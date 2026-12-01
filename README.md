@@ -37,7 +37,7 @@
 Copy `.env.example` to `.env` and fill in your AI provider, model, and API key (all AI settings are configured on the backend in `.env`):
 
 - `DEFAULT_PROVIDER`: `gemini` (default) or `openai_compatible`
-- `DEFAULT_MODEL`: e.g. `gemini-2.5-flash` (or your OpenAI-compatible model name)
+- `DEFAULT_MODEL`: e.g. `gemini-3.5-flash-lite` (or your OpenAI-compatible model name)
 - `DEFAULT_BASE_URL`: Leave empty for Google Gemini; set only when using a custom OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` or `https://openrouter.ai/api/v1`)
 - `GEMINI_API_KEY` / `OPENAI_API_KEY`: Your API key
 - `PORT`: Server port (default `8000`)
