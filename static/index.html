@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dịch Truyện convert</title>
+  <link rel="stylesheet" href="/static/styles.css?v=8" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <h1>Dịch Truyện convert</h1>
+      <p class="subtitle">Chuyển bản convert thô sang tiếng Việt mượt mà, giữ mạch văn và xưng hô nhất quán.</p>
+    </header>
+
+    <!-- 1. Tải file & Cấu hình -->
+    <section class="card">
+      <div class="section-title">1. Chọn file truyện &amp; Cấu hình dịch</div>
+
+      <div class="field">
+        <label for="fileInput">File truyện gốc (PDF, EPUB, PRC, DOC, DOCX, TXT) <span class="muted">(Bắt buộc *)</span></label>
+        <div class="file-row">
+          <input id="fileInput" type="file" accept=".pdf,.epub,.prc,.mobi,.doc,.docx,.txt" />
+          <span id="inspectStatus" class="muted"></span>
+        </div>
+      </div>
+
+      <div id="fileSummary" class="file-summary hidden">
+        <div><strong id="bookTitle"></strong></div>
+        <div id="splitInfo" class="muted"></div>
+      </div>
+
+      <div class="grid-3">
+        <div class="field">
+          <label for="genreSelect">Thể loại / Văn phong <span class="muted">(Tùy chọn)</span></label>
+          <select id="genreSelect"></select>
+        </div>
+
+        <div class="field">
+          <label for="rangeModeSelect">Phạm vi dịch <span class="muted">(Tùy chọn)</span></label>
+          <select id="rangeModeSelect">
+            <option value="all">Toàn bộ truyện</option>
+            <option value="partial">Thử nghiệm N mục đầu</option>
+          </select>
+        </div>
+
+        <div class="field" id="unitCountField">
+          <label for="unitCountInput" id="unitCountLabel">Số lượng chương/phần đầu</label>
+          <input id="unitCountInput" type="number" min="1" value="3" />
+        </div>
+      </div>
+
+      <div class="row-between">
+        <label class="checkbox-label">
+          <input id="footnotesCheckbox" type="checkbox" checked />
+          <span>Kèm Chú giải (Footnotes) thuật ngữ/điển cố cuối mỗi chương</span>
+        </label>
+
+        <div class="actions">
+          <button id="startBtn" class="btn btn-primary" disabled>Bắt đầu dịch</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Thanh tiến độ & Điều khiển -->
+    <section id="progressCard" class="card hidden">
+      <div class="row-between">
+        <div class="section-title">2. Tiến độ dịch</div>
+        <span id="statusBadge" class="badge">Đang chờ</span>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-bar">
+          <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <span id="progressPercent" class="progress-percent">0%</span>
+      </div>
+
+      <div class="row-between progress-meta">
+        <span id="statusMessage" class="muted">Đang chuẩn bị...</span>
+        <span id="unitCounter" class="muted">0 / 0</span>
+      </div>
+      <div class="row-between progress-meta">
+        <span id="elapsedTime" class="muted"></span>
+        <span id="lastUpdated" class="muted"></span>
+      </div>
+
+      <div id="gapNotice" class="warning-box hidden"></div>
+      <div id="errorBox" class="error-box hidden"></div>
+      <ul id="activityLog" class="activity-log hidden"></ul>
+
+      <div class="actions-row">
+        <button id="pauseBtn" class="btn btn-secondary hidden">Tạm dừng</button>
+        <button id="resumeBtn" class="btn btn-primary hidden">Tiếp tục dịch</button>
+        <button id="translateAllBtn" class="btn btn-outline hidden">Dịch tiếp toàn bộ truyện</button>
+        <button id="resetBtn" class="btn btn-outline hidden">Đặt lại tiến độ</button>
+      </div>
+    </section>
+
+    <!-- 3. Xem trước PDF & Tải về -->
+    <section id="outputCard" class="card hidden">
+      <div class="row-between">
+        <div class="section-title">3. Đọc trực tiếp &amp; Tải về</div>
+        <div class="preview-actions">
+          <span id="previewHint" class="muted preview-hint"></span>
+          <button id="refreshPreviewBtn" class="btn btn-small btn-outline">Cập nhật bản xem PDF</button>
+        </div>
+      </div>
+
+      <div class="download-bar">
+        <span class="muted">Tải bản dịch:</span>
+        <a class="btn btn-download" data-fmt="pdf" target="_blank">PDF</a>
+        <a class="btn btn-download" data-fmt="epub" target="_blank">EPUB</a>
+        <a class="btn btn-download" data-fmt="html" target="_blank">HTML</a>
+        <a class="btn btn-download" data-fmt="docx" target="_blank">DOCX</a>
+        <a class="btn btn-download" data-fmt="prc" target="_blank">PRC</a>
+        <a class="btn btn-download" data-fmt="txt" target="_blank">TXT</a>
+      </div>
+
+      <div id="pdfPreviewWrap" class="pdf-viewer-wrap">
+        <iframe id="pdfPreviewFrame" title="Xem trước bản dịch PDF"></iframe>
+      </div>
+    </section>
+
+    <!-- Tác vụ gần đây (để khôi phục khi mở lại trình duyệt) -->
+    <section id="historyCard" class="card hidden">
+      <div class="row-between history-header">
+        <div class="section-title">Phiên dịch gần đây</div>
+        <button id="clearHistoryBtn" type="button" class="btn btn-small btn-outline btn-danger-outline" title="Xóa toàn bộ danh sách hiển thị (dữ liệu đã dịch vẫn được lưu trong CSDL)">Xóa tất cả</button>
+      </div>
+      <ul id="historyList" class="history-list"></ul>
+    </section>
+  </main>
+
+  <script src="/static/app.js?v=8"></script>
+</body>
+</html>

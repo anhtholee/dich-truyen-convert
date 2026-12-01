@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime, timezone
+from typing import Dict, Optional
+
+from app.splitter import split_long_chapter_for_llm
+from app.storage import JobStorage
+from app.translator import merge_glossary, translate_chunk_with_retry, validate_chunk_translation
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class TranslationWorkerManager:
+    """Manages per-job background translation threads with pause/resume support."""
+
+    def __init__(self, storage: JobStorage) -> None:
+        self.storage = storage
+        self._lock = threading.Lock()
+        self._threads: Dict[str, threading.Thread] = {}
+        self._stop_events: Dict[str, threading.Event] = {}
+        self._api_keys: Dict[str, str] = {}
+
+    def set_api_key(self, job_id: str, api_key: str) -> None:
+        with self._lock:
+            if api_key.strip():
+                self._api_keys[job_id] = api_key.strip()
+
+    def get_api_key(self, job_id: str) -> str:
+        with self._lock:
+            return self._api_keys.get(job_id, "")
+
+    def is_running(self, job_id: str) -> bool:
+        with self._lock:
+            t = self._threads.get(job_id)
+            return bool(t and t.is_alive())
+
+    def start_job(
+        self,
+        job_id: str,
+        api_key: str,
+        *,
+        new_target_units: Optional[int] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        base_url: Optional[str] = None,
+    ) -> None:
+        with self._lock:
+            if api_key.strip():
+                self._api_keys[job_id] = api_key.strip()
+
+            existing = self._threads.get(job_id)
+            ev = self._stop_events.get(job_id)
+            if existing and existing.is_alive():
+                if ev and ev.is_set():
+                    existing.join(timeout=2.0)
+                if existing.is_alive():
+                    return
+
+            job = self.storage.get_job(job_id)
+            if not job:
+                raise KeyError(f"Không tìm thấy tác vụ {job_id}")
+
+            updates: dict = {"status": "running", "error_message": "", "status_message": "Đang khởi động luồng dịch...", "started_at": _utc_now(), "finished_at": ""}
+            if new_target_units is not None:
+                clamped = max(1, min(int(new_target_units), int(job["total_units"])))
+                updates["target_units"] = clamped
+            if provider:
+                updates["provider"] = provider
+            if model:
+                updates["model"] = model
+            if base_url is not None:
+                updates["base_url"] = base_url
+
+            self.storage.update_job_status(job_id, **updates)
+
+            stop_event = threading.Event()
+            self._stop_events[job_id] = stop_event
+
+            thread = threading.Thread(
+                target=self._run_job,
+                args=(job_id, stop_event),
+                name=f"translator-{job_id[:8]}",
+                daemon=True,
+            )
+            self._threads[job_id] = thread
+            thread.start()
+
+    def pause_job(self, job_id: str) -> bool:
+        with self._lock:
+            ev = self._stop_events.get(job_id)
+            t = self._threads.get(job_id)
+            if ev and t and t.is_alive():
+                ev.set()
+                self.storage.update_job_status(
+                    job_id,
+                    status_message="Đang tạm dừng sau bước hiện tại...",
+                )
+                return True
+        return False
+
+    def _run_job(self, job_id: str, stop_event: threading.Event) -> None:
+        try:
+            job = self.storage.get_job(job_id)
+            if not job:
+                return
+
+            api_key = self.get_api_key(job_id)
+            glossary = dict(job.get("glossary") or {})
+            target_units = int(job["target_units"])
+            chapters = self.storage.get_chapters(job_id, only_completed=False)
+
+            for ch in chapters:
+                unit_idx = int(ch["unit_index"])
+                if unit_idx > target_units:
+                    break
+
+                if ch["status"] == "completed":
+                    continue
+
+                if stop_event.is_set():
+                    completed_count = self.storage.recount_completed(job_id)
+                    self.storage.update_job_status(
+                        job_id,
+                        status="paused",
+                        completed_units=completed_count,
+                        status_message=f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch).",
+                    )
+                    return
+
+                self.storage.update_chapter(job_id, unit_idx, status="translating", error_message="")
+                self.storage.update_job_status(
+                    job_id,
+                    current_unit=unit_idx,
+                    status="running",
+                    status_message=f"Đang dịch {ch['title']} ({unit_idx}/{target_units})...",
+                )
+
+                sub_chunks = split_long_chapter_for_llm(ch["source_text"])
+                translated_parts: list[str] = []
+                footnote_parts: list[str] = []
+                translated_title = ch["title"]
+                total_retries = int(ch.get("retry_count") or 0)
+                previous_tail = ""
+                done_sub_chunks = 0
+
+                raw_partial = (ch.get("partial_state_json") or "").strip()
+                if raw_partial:
+                    try:
+                        pstate = json.loads(raw_partial)
+                        if (
+                            isinstance(pstate, dict)
+                            and pstate.get("total_sub_chunks") == len(sub_chunks)
+                            and 0 < int(pstate.get("done_sub_chunks") or 0) < len(sub_chunks)
+                        ):
+                            done_sub_chunks = int(pstate["done_sub_chunks"])
+                            translated_parts = list(pstate.get("translated_parts") or [])
+                            footnote_parts = list(pstate.get("footnote_parts") or [])
+                            translated_title = str(pstate.get("translated_title") or ch["title"])
+                            previous_tail = str(pstate.get("previous_tail") or "")
+                    except Exception:
+                        done_sub_chunks = 0
+
+                for sub_i, sub_text in enumerate(sub_chunks, start=1):
+                    if sub_i <= done_sub_chunks:
+                        continue
+                    if stop_event.is_set():
+                        self.storage.update_chapter(job_id, unit_idx, status="pending")
+                        completed_count = self.storage.recount_completed(job_id)
+                        self.storage.update_job_status(
+                            job_id,
+                            status="paused",
+                            completed_units=completed_count,
+                            status_message=f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch).",
+                        )
+                        return
+
+                    if len(sub_chunks) > 1:
+                        self.storage.update_job_status(
+                            job_id,
+                            status_message=f"Đang dịch {ch['title']} (đoạn {sub_i}/{len(sub_chunks)})...",
+                        )
+
+                    def _on_retry(attempt: int, max_attempts: int, delay: float, err_msg: str) -> None:
+                        self.storage.update_chapter(
+                            job_id,
+                            unit_idx,
+                            retry_count=total_retries + attempt,
+                        )
+                        reason = " (hết thời gian chờ AI)" if "timeout" in err_msg.lower() else ""
+                        self.storage.update_job_status(
+                            job_id,
+                            status_message=f"Đang thử lại ({attempt}/{max_attempts}) sau {delay:.0f}s cho {ch['title']}{reason}...",
+                        )
+
+                    res = translate_chunk_with_retry(
+                        provider=job["provider"],
+                        model=job["model"],
+                        base_url=job["base_url"],
+                        api_key=api_key,
+                        genre=job["genre"],
+                        include_footnotes=bool(job["include_footnotes"]),
+                        title=ch["title"],
+                        source_chunk=sub_text,
+                        glossary=glossary,
+                        previous_tail=previous_tail,
+                        stop_event=stop_event,
+                        on_retry=_on_retry,
+                    )
+
+                    total_retries += res.retries_used
+                    if sub_i == 1 and res.translated_title and job["has_chapters"]:
+                        translated_title = res.translated_title
+
+                    translated_parts.append(res.translated_text.strip())
+                    if res.footnotes_text.strip():
+                        footnote_parts.append(res.footnotes_text.strip())
+
+                    glossary = merge_glossary(glossary, res.glossary_updates)
+                    # Keep last ~600 chars of translated sub-chunk for continuity
+                    paras = [p.strip() for p in res.translated_text.split("\n\n") if p.strip()]
+                    previous_tail = "\n\n".join(paras[-2:])[-700:] if paras else ""
+
+                    # Checkpoint multi-chunk chapter progress after each finished sub-chunk
+                    if len(sub_chunks) > 1 and sub_i < len(sub_chunks):
+                        partial_payload = json.dumps(
+                            {
+                                "total_sub_chunks": len(sub_chunks),
+                                "done_sub_chunks": sub_i,
+                                "translated_parts": translated_parts,
+                                "footnote_parts": footnote_parts,
+                                "translated_title": translated_title,
+                                "previous_tail": previous_tail,
+                            },
+                            ensure_ascii=False,
+                        )
+                        self.storage.update_chapter(
+                            job_id,
+                            unit_idx,
+                            partial_state_json=partial_payload,
+                        )
+                        self.storage.update_job_status(job_id, glossary=glossary)
+
+                full_translation = "\n\n".join(p for p in translated_parts if p)
+                full_footnotes = "\n".join(f for f in footnote_parts if f)
+
+                invalid_reason = validate_chunk_translation(ch["source_text"], full_translation)
+                if invalid_reason:
+                    raise RuntimeError(
+                        f"Chương {unit_idx} ({ch['title']}) có bản dịch không hợp lệ: {invalid_reason}"
+                    )
+
+                self.storage.update_chapter(
+                    job_id,
+                    unit_idx,
+                    status="completed",
+                    translated_text=full_translation,
+                    footnotes_text=full_footnotes,
+                    partial_state_json="",
+                    retry_count=total_retries,
+                    error_message="",
+                )
+                # Update chapter title in DB if translated nicely while keeping original index
+                if translated_title and translated_title != ch["title"]:
+                    with self.storage._lock, self.storage._connect() as conn:
+                        conn.execute(
+                            "UPDATE chapters SET title = ? WHERE job_id = ? AND unit_index = ?",
+                            (translated_title, job_id, unit_idx),
+                        )
+
+                completed_count = self.storage.recount_completed(job_id)
+                self.storage.update_job_status(
+                    job_id,
+                    completed_units=completed_count,
+                    glossary=glossary,
+                    status_message=f"Đã hoàn thành {completed_count}/{target_units}: {translated_title}",
+                )
+
+            completed_count = self.storage.recount_completed(job_id)
+            self.storage.update_job_status(
+                job_id,
+                status="completed",
+                completed_units=completed_count,
+                finished_at=_utc_now(),
+                status_message=f"Hoàn tất! Đã dịch xong {completed_count}/{target_units} mục.",
+            )
+
+        except InterruptedError:
+            # Paused cleanly
+            job = self.storage.get_job(job_id)
+            if job:
+                # Reset any chapter left in 'translating' back to 'pending'
+                for ch in self.storage.get_chapters(job_id):
+                    if ch["status"] == "translating":
+                        self.storage.update_chapter(job_id, int(ch["unit_index"]), status="pending")
+                completed_count = self.storage.recount_completed(job_id)
+                self.storage.update_job_status(
+                    job_id,
+                    status="paused",
+                    completed_units=completed_count,
+                    status_message=f"Đã tạm dừng ({completed_count}/{job['target_units']} mục đã dịch).",
+                )
+        except Exception as exc:
+            for ch in self.storage.get_chapters(job_id):
+                if ch["status"] == "translating":
+                    self.storage.update_chapter(
+                        job_id,
+                        int(ch["unit_index"]),
+                        status="failed",
+                        error_message=str(exc),
+                    )
+            completed_count = self.storage.recount_completed(job_id)
+            self.storage.update_job_status(
+                job_id,
+                status="failed",
+                completed_units=completed_count,
+                error_message=str(exc),
+                status_message=f"Gặp lỗi: {exc}",
+            )
