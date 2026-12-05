@@ -20,13 +20,22 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_PROVIDER = os.getenv("DEFAULT_PROVIDER", "gemini")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemini-2.5-flash")
 DEFAULT_BASE_URL = os.getenv("DEFAULT_BASE_URL", "")
+GEMINI_THINKING_LEVEL = (os.getenv("GEMINI_THINKING_LEVEL", "minimal") or "minimal").strip().lower()
+VALID_GEMINI_THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 PORT = int(os.getenv("PORT", "8000"))
 
 MAX_CHUNK_CHARS = 10000
+MAX_CHUNK_CHARS_ZH = 5000
 MAX_GLOSSARY_ENTRIES = 60
 MAX_RETRIES = 5
+TEXT_TRANSLATION_MAX_WORDS = int(os.getenv("TEXT_TRANSLATION_MAX_WORDS", "5000") or "5000")
+
+
+def get_max_chunk_chars(source_lang: str) -> int:
+    """Return optimal max chunk size in chars for the detected source language."""
+    return MAX_CHUNK_CHARS_ZH if source_lang == "zh" else MAX_CHUNK_CHARS
 
 
 def _read_env_var(name: str, default: str = "") -> str:
@@ -52,6 +61,26 @@ def get_env_api_key(provider: str) -> str:
     env_var = "GEMINI_API_KEY" if provider == "gemini" else "OPENAI_API_KEY"
     fallback = GEMINI_API_KEY if provider == "gemini" else OPENAI_API_KEY
     return _read_env_var(env_var, fallback)
+
+
+def get_gemini_thinking_level() -> str:
+    """Resolve Gemini thinking level from .env or process env, defaulting to 'minimal'."""
+    level = _read_env_var("GEMINI_THINKING_LEVEL", GEMINI_THINKING_LEVEL).lower()
+    if level in VALID_GEMINI_THINKING_LEVELS:
+        return level
+    return "minimal"
+
+
+def get_text_translation_max_words() -> int:
+    """Resolve max word/CJK-character limit for quick text translation."""
+    raw = _read_env_var("TEXT_TRANSLATION_MAX_WORDS", str(TEXT_TRANSLATION_MAX_WORDS))
+    try:
+        val = int(raw)
+        if val > 0:
+            return val
+    except ValueError:
+        pass
+    return 5000
 
 
 def load_skill_rules() -> str:

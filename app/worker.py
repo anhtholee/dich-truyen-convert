@@ -5,6 +5,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
+from app.config import get_max_chunk_chars
 from app.splitter import split_long_chapter_for_llm
 from app.storage import JobStorage
 from app.translator import merge_glossary, translate_chunk_with_retry, validate_chunk_translation
@@ -109,6 +110,8 @@ class TranslationWorkerManager:
                 return
 
             api_key = self.get_api_key(job_id)
+            source_lang = job.get("source_lang") or "vi_convert"
+            max_chunk_chars = get_max_chunk_chars(source_lang)
             glossary = dict(job.get("glossary") or {})
             target_units = int(job["target_units"])
             chapters = self.storage.get_chapters(job_id, only_completed=False)
@@ -139,7 +142,7 @@ class TranslationWorkerManager:
                     status_message=f"Đang dịch {ch['title']} ({unit_idx}/{target_units})...",
                 )
 
-                sub_chunks = split_long_chapter_for_llm(ch["source_text"])
+                sub_chunks = split_long_chapter_for_llm(ch["source_text"], max_chars=max_chunk_chars)
                 translated_parts: list[str] = []
                 footnote_parts: list[str] = []
                 translated_title = ch["title"]
@@ -206,6 +209,8 @@ class TranslationWorkerManager:
                         title=ch["title"],
                         source_chunk=sub_text,
                         glossary=glossary,
+                        source_lang=source_lang,
+                        custom_notes=str(job.get("custom_notes") or ""),
                         previous_tail=previous_tail,
                         stop_event=stop_event,
                         on_retry=_on_retry,
@@ -247,7 +252,11 @@ class TranslationWorkerManager:
                 full_translation = "\n\n".join(p for p in translated_parts if p)
                 full_footnotes = "\n".join(f for f in footnote_parts if f)
 
-                invalid_reason = validate_chunk_translation(ch["source_text"], full_translation)
+                invalid_reason = validate_chunk_translation(
+                    ch["source_text"],
+                    full_translation,
+                    source_lang=source_lang,
+                )
                 if invalid_reason:
                     raise RuntimeError(
                         f"Chương {unit_idx} ({ch['title']}) có bản dịch không hợp lệ: {invalid_reason}"

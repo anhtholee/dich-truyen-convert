@@ -21,12 +21,14 @@ from app.config import (
     UPLOAD_DIR,
     get_env_ai_config,
     get_env_api_key,
+    get_max_chunk_chars,
+    get_text_translation_max_words,
 )
 from app.exporters import export_novel
 from app.parsers import SUPPORTED_EXTENSIONS, parse_novel_file
 from app.splitter import split_novel
-from app.storage import JobStorage
-from app.translator import GENRE_LABELS
+from app.storage import JobStorage, count_words_and_tokens
+from app.translator import GENRE_LABELS, SOURCE_LANG_LABELS, detect_source_language, translate_text
 from app.worker import TranslationWorkerManager
 
 app = FastAPI(title="Dịch Truyện convert")
@@ -42,9 +44,19 @@ class StartJobRequest(BaseModel):
     model: Optional[str] = None
     base_url: Optional[str] = None
     api_key: str = ""
+    source_lang: str = "auto"
     genre: str = "auto"
     include_footnotes: bool = True
     target_units: Optional[int] = None
+    custom_notes: Optional[str] = None
+
+
+class TranslateTextRequest(BaseModel):
+    text: str
+    source_lang: str = "auto"
+    genre: str = "auto"
+    include_footnotes: bool = True
+    custom_notes: str = ""
 
 
 def _resolve_api_key(provider: str, provided_key: str) -> str:
@@ -67,8 +79,66 @@ def serve_index():
 @app.get("/api/defaults")
 def get_defaults():
     return {
+        "source_languages": [{"id": k, "label": v} for k, v in SOURCE_LANG_LABELS.items()],
         "genres": [{"id": k, "label": v} for k, v in GENRE_LABELS.items()],
         "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
+        "text_max_words": get_text_translation_max_words(),
+    }
+
+
+@app.post("/api/translate-text")
+def translate_text_endpoint(payload: TranslateTextRequest):
+    clean = (payload.text or "").strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập đoạn văn bản cần dịch.")
+
+    word_count, approx_token_count = count_words_and_tokens([clean])
+    if word_count == 0:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập đoạn văn bản cần dịch.")
+
+    max_words = get_text_translation_max_words()
+    if word_count > max_words:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Văn bản dài {word_count:,} từ/ký tự Hán, vượt giới hạn {max_words:,} của tab Dịch Văn Bản. "
+                "Vui lòng chuyển sang tab 'Dịch File Truyện' để dịch văn bản dài."
+            ),
+        )
+
+    source_lang = payload.source_lang if payload.source_lang in SOURCE_LANG_LABELS else "auto"
+    genre = payload.genre if payload.genre in GENRE_LABELS else "auto"
+
+    provider, model, base_url = get_env_ai_config()
+    resolved_key = get_env_api_key(provider)
+    if not resolved_key and not base_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
+        )
+
+    try:
+        result = translate_text(
+            text=clean,
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=resolved_key,
+            source_lang=source_lang,
+            genre=genre,
+            include_footnotes=payload.include_footnotes,
+            custom_notes=payload.custom_notes,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return {
+        "translated_text": result["translated_text"],
+        "footnotes_text": result["footnotes_text"],
+        "detected_source_lang": result["detected_source_lang"],
+        "word_count": word_count,
+        "approx_token_count": approx_token_count,
+        "chunks_used": result["chunks_used"],
     }
 
 
@@ -126,9 +196,13 @@ async def inspect_file(file: UploadFile = File(...)):
             "title": existing_job["title"],
             "author": existing_job["author"],
             "source_format": existing_job["source_format"],
+            "source_lang": existing_job.get("source_lang") or "vi_convert",
             "split_mode": existing_job["split_mode"],
             "has_chapters": existing_job["has_chapters"],
             "total_units": existing_job["total_units"],
+            "word_count": existing_job.get("word_count", 0),
+            "approx_token_count": existing_job.get("approx_token_count", 0),
+            "custom_notes": existing_job.get("custom_notes", ""),
             "sample_titles": [c["title"] for c in chapters[:5]],
             "resumed": True,
             "completed_units": audit["valid_completed_units"],
@@ -143,7 +217,13 @@ async def inspect_file(file: UploadFile = File(...)):
         parsed = parse_novel_file(saved_path, original_filename=original_name)
         if not parsed.full_text.strip() and not parsed.toc_chapters:
             raise HTTPException(status_code=400, detail="Không trích xuất được nội dung văn bản từ file này.")
-        split_res = split_novel(parsed)
+        lang_samples = (
+            (ch.content for ch in parsed.toc_chapters)
+            if parsed.toc_chapters
+            else [parsed.full_text]
+        )
+        detected_lang = detect_source_language(lang_samples)
+        split_res = split_novel(parsed, max_chunk_chars=get_max_chunk_chars(detected_lang))
     except HTTPException:
         saved_path.unlink(missing_ok=True)
         raise
@@ -167,9 +247,11 @@ async def inspect_file(file: UploadFile = File(...)):
         genre="auto",
         include_footnotes=True,
         file_checksum=file_checksum,
+        source_lang=detected_lang,
     )
     # Remove raw uploaded file once parsed & stored in SQLite
     saved_path.unlink(missing_ok=True)
+    created_job = storage.get_job(job_id) or {}
 
     return {
         "job_id": job_id,
@@ -177,9 +259,12 @@ async def inspect_file(file: UploadFile = File(...)):
         "title": parsed.title,
         "author": parsed.author,
         "source_format": parsed.source_format,
+        "source_lang": detected_lang,
         "split_mode": split_res.split_mode,
         "has_chapters": split_res.has_chapters,
         "total_units": len(split_res.chapters),
+        "word_count": created_job.get("word_count", 0),
+        "approx_token_count": created_job.get("approx_token_count", 0),
         "sample_titles": [ch.title for ch in split_res.chapters[:5]],
         "resumed": False,
         "completed_units": 0,
@@ -204,11 +289,21 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
 
-    # Also update genre / include_footnotes and make job visible in recent history again
+    # Also update source_lang / genre / include_footnotes / custom_notes and restore recent history visibility
+    effective_lang = (
+        payload.source_lang
+        if payload.source_lang in {"vi_convert", "zh", "en"}
+        else (job.get("source_lang") or "vi_convert")
+    )
+    effective_notes = (
+        payload.custom_notes.strip()
+        if payload.custom_notes is not None
+        else str(job.get("custom_notes") or "")
+    )
     with storage._lock, storage._connect() as conn:
         conn.execute(
-            "UPDATE jobs SET genre = ?, include_footnotes = ?, hidden_in_history = 0 WHERE id = ?",
-            (payload.genre, 1 if payload.include_footnotes else 0, job_id),
+            "UPDATE jobs SET source_lang = ?, genre = ?, include_footnotes = ?, custom_notes = ?, hidden_in_history = 0 WHERE id = ?",
+            (effective_lang, payload.genre, 1 if payload.include_footnotes else 0, effective_notes, job_id),
         )
 
     # Re-queue failed, interrupted, and broken/empty completed chapters before starting

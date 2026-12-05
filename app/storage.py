@@ -1,14 +1,49 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from app.config import DB_PATH
 from app.models import ParsedDocument, SplitResult
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
+
+
+def count_words_and_tokens(texts: Iterable[str]) -> tuple[int, int]:
+    """Count words and approximate LLM tokens in a single streaming pass with minimal memory."""
+    total_chars = 0
+    total_words = 0
+    cjk_chars = 0
+
+    for text in texts:
+        if not text:
+            continue
+        total_chars += len(text)
+        if _CJK_RE.search(text):
+            n_cjk = len(_CJK_RE.findall(text))
+            cjk_chars += n_cjk
+            non_cjk_words = len(_CJK_RE.sub(" ", text).split())
+            total_words += n_cjk + non_cjk_words
+        else:
+            total_words += len(text.split())
+
+    if total_chars == 0 or total_words == 0:
+        return 0, 0
+
+    non_cjk_chars = max(0, total_chars - cjk_chars)
+    non_cjk_words = max(0, total_words - cjk_chars)
+    if non_cjk_words > 0:
+        non_cjk_tokens = (non_cjk_chars / 3.5 + non_cjk_words * 1.4) / 2.0
+    else:
+        non_cjk_tokens = non_cjk_chars / 3.5 if non_cjk_chars > 0 else 0.0
+
+    approx_tokens = max(1, round(cjk_chars + non_cjk_tokens))
+    return total_words, approx_tokens
 
 
 def _utc_now() -> str:
@@ -48,13 +83,17 @@ class JobStorage:
                     provider TEXT NOT NULL,
                     model TEXT NOT NULL,
                     base_url TEXT NOT NULL DEFAULT '',
+                    source_lang TEXT NOT NULL DEFAULT 'vi_convert',
                     genre TEXT NOT NULL DEFAULT 'auto',
                     include_footnotes INTEGER NOT NULL DEFAULT 1,
                     status TEXT NOT NULL DEFAULT 'queued',
                     status_message TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     glossary_json TEXT NOT NULL DEFAULT '{}',
+                    custom_notes TEXT NOT NULL DEFAULT '',
                     hidden_in_history INTEGER NOT NULL DEFAULT 0,
+                    word_count INTEGER NOT NULL DEFAULT -1,
+                    approx_token_count INTEGER NOT NULL DEFAULT -1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     started_at TEXT NOT NULL DEFAULT '',
@@ -84,6 +123,10 @@ class JobStorage:
                 ("jobs", "started_at", "TEXT NOT NULL DEFAULT ''"),
                 ("jobs", "finished_at", "TEXT NOT NULL DEFAULT ''"),
                 ("jobs", "hidden_in_history", "INTEGER NOT NULL DEFAULT 0"),
+                ("jobs", "word_count", "INTEGER NOT NULL DEFAULT -1"),
+                ("jobs", "approx_token_count", "INTEGER NOT NULL DEFAULT -1"),
+                ("jobs", "source_lang", "TEXT NOT NULL DEFAULT 'vi_convert'"),
+                ("jobs", "custom_notes", "TEXT NOT NULL DEFAULT ''"),
                 ("chapters", "partial_state_json", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 try:
@@ -104,20 +147,25 @@ class JobStorage:
         genre: str,
         include_footnotes: bool,
         file_checksum: str = "",
+        source_lang: str = "vi_convert",
     ) -> None:
         now = _utc_now()
         total_units = len(split_result.chapters)
         clamped_target = max(1, min(target_units, total_units))
+        word_count, approx_token_count = count_words_and_tokens(
+            s for ch in split_result.chapters for s in (ch.title, ch.content)
+        )
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO jobs (
                     id, filename, file_checksum, title, author, source_format, split_mode, has_chapters,
                     total_units, target_units, completed_units, current_unit,
-                    provider, model, base_url, genre, include_footnotes,
+                    provider, model, base_url, source_lang, genre, include_footnotes,
                     status, status_message, error_message, glossary_json,
+                    word_count, approx_token_count,
                     created_at, updated_at, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 'queued', 'Đang chuẩn bị...', '', '{}', ?, ?, '', '')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, 'queued', 'Đang chuẩn bị...', '', '{}', ?, ?, ?, ?, '', '')
                 """,
                 (
                     job_id,
@@ -133,8 +181,11 @@ class JobStorage:
                     provider,
                     model,
                     base_url,
+                    source_lang,
                     genre,
                     1 if include_footnotes else 0,
+                    word_count,
+                    approx_token_count,
                     now,
                     now,
                 ),
@@ -152,6 +203,37 @@ class JobStorage:
                 ],
             )
 
+    def _hydrate_job_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["has_chapters"] = bool(d["has_chapters"])
+        d["include_footnotes"] = bool(d["include_footnotes"])
+        d["custom_notes"] = d.get("custom_notes") or ""
+        try:
+            d["glossary"] = json.loads(d["glossary_json"] or "{}")
+        except json.JSONDecodeError:
+            d["glossary"] = {}
+
+        wc = d.get("word_count")
+        tc = d.get("approx_token_count")
+        if wc is None or int(wc) < 0 or tc is None or int(tc) < 0:
+            cur = conn.execute(
+                "SELECT title, source_text FROM chapters WHERE job_id = ?",
+                (d["id"],),
+            )
+            word_count, approx_token_count = count_words_and_tokens(
+                s for title, src in cur for s in (title, src)
+            )
+            conn.execute(
+                "UPDATE jobs SET word_count = ?, approx_token_count = ? WHERE id = ?",
+                (word_count, approx_token_count, d["id"]),
+            )
+            d["word_count"] = word_count
+            d["approx_token_count"] = approx_token_count
+        else:
+            d["word_count"] = int(wc)
+            d["approx_token_count"] = int(tc)
+        return d
+
     def find_job_by_checksum(self, checksum: str) -> Optional[dict[str, Any]]:
         """Return the most recent job for the given file checksum, or None."""
         if not checksum:
@@ -163,28 +245,14 @@ class JobStorage:
             ).fetchone()
             if not row:
                 return None
-            d = dict(row)
-            d["has_chapters"] = bool(d["has_chapters"])
-            d["include_footnotes"] = bool(d["include_footnotes"])
-            try:
-                d["glossary"] = json.loads(d["glossary_json"] or "{}")
-            except json.JSONDecodeError:
-                d["glossary"] = {}
-            return d
+            return self._hydrate_job_row(conn, row)
 
     def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 return None
-            d = dict(row)
-            d["has_chapters"] = bool(d["has_chapters"])
-            d["include_footnotes"] = bool(d["include_footnotes"])
-            try:
-                d["glossary"] = json.loads(d["glossary_json"] or "{}")
-            except json.JSONDecodeError:
-                d["glossary"] = {}
-            return d
+            return self._hydrate_job_row(conn, row)
 
     def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -192,7 +260,7 @@ class JobStorage:
                 """
                 SELECT id, filename, title, source_format, split_mode, has_chapters,
                        total_units, target_units, completed_units, current_unit,
-                       provider, model, genre, include_footnotes, status, status_message,
+                       provider, model, source_lang, genre, include_footnotes, status, status_message,
                        error_message, created_at, updated_at
                 FROM jobs
                 WHERE COALESCE(hidden_in_history, 0) = 0
@@ -352,6 +420,11 @@ class JobStorage:
     def audit_chapters(self, job_id: str) -> dict[str, Any]:
         """Audit all chapters in SQL without loading full text, detecting gaps and broken outputs."""
         with self._lock, self._connect() as conn:
+            job_row = conn.execute(
+                "SELECT source_lang FROM jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            source_lang = (job_row["source_lang"] if job_row else "vi_convert") or "vi_convert"
             rows = conn.execute(
                 """
                 SELECT unit_index, title, status, error_message,
@@ -387,6 +460,9 @@ class JobStorage:
                     broken_reason = "Bản dịch bị rỗng"
                 elif has_tr_tag > 0 or has_gl_tag > 0:
                     broken_reason = "Lẫn thẻ kỹ thuật từ AI"
+                elif source_lang == "zh":
+                    if src_len >= 200 and tr_len < max(120, int(src_len * 0.9)):
+                        broken_reason = "Bản dịch quá ngắn / bị cắt cụt"
                 elif src_len >= 500 and tr_len < max(120, int(src_len * 0.35)):
                     broken_reason = "Bản dịch quá ngắn / bị cắt cụt"
 
