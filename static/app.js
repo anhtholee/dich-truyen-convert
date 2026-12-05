@@ -1,16 +1,26 @@
 (() => {
   const els = {
+    appContainer: document.getElementById("appContainer"),
+    tabBtnFile: document.getElementById("tabBtnFile"),
+    tabBtnText: document.getElementById("tabBtnText"),
+    fileTabPanel: document.getElementById("fileTabPanel"),
+    textTabPanel: document.getElementById("textTabPanel"),
     fileInput: document.getElementById("fileInput"),
     inspectStatus: document.getElementById("inspectStatus"),
     fileSummary: document.getElementById("fileSummary"),
     bookTitle: document.getElementById("bookTitle"),
+    fileNameMeta: document.getElementById("fileNameMeta"),
+    fileStats: document.getElementById("fileStats"),
     splitInfo: document.getElementById("splitInfo"),
+    sourceLangSelect: document.getElementById("sourceLangSelect"),
     genreSelect: document.getElementById("genreSelect"),
     rangeModeSelect: document.getElementById("rangeModeSelect"),
     unitCountField: document.getElementById("unitCountField"),
     unitCountLabel: document.getElementById("unitCountLabel"),
     unitCountInput: document.getElementById("unitCountInput"),
     footnotesCheckbox: document.getElementById("footnotesCheckbox"),
+    fileNotesDetails: document.getElementById("fileNotesDetails"),
+    fileCustomNotesInput: document.getElementById("fileCustomNotesInput"),
     startBtn: document.getElementById("startBtn"),
     progressCard: document.getElementById("progressCard"),
     statusBadge: document.getElementById("statusBadge"),
@@ -35,12 +45,42 @@
     historyCard: document.getElementById("historyCard"),
     historyList: document.getElementById("historyList"),
     clearHistoryBtn: document.getElementById("clearHistoryBtn"),
+    textSourceLangSelect: document.getElementById("textSourceLangSelect"),
+    textGenreSelect: document.getElementById("textGenreSelect"),
+    textFootnotesCheckbox: document.getElementById("textFootnotesCheckbox"),
+    textNotesDetails: document.getElementById("textNotesDetails"),
+    textCustomNotesInput: document.getElementById("textCustomNotesInput"),
+    textClearBtn: document.getElementById("textClearBtn"),
+    textSourceInput: document.getElementById("textSourceInput"),
+    textErrorBox: document.getElementById("textErrorBox"),
+    textLiveCounter: document.getElementById("textLiveCounter"),
+    textCancelBtn: document.getElementById("textCancelBtn"),
+    textTranslateBtn: document.getElementById("textTranslateBtn"),
+    textCopyBtn: document.getElementById("textCopyBtn"),
+    textDownloadBtn: document.getElementById("textDownloadBtn"),
+    textOutputMeta: document.getElementById("textOutputMeta"),
+    textOutputContent: document.getElementById("textOutputContent"),
+    textFootnotesWrap: document.getElementById("textFootnotesWrap"),
+    textFootnotesContent: document.getElementById("textFootnotesContent"),
   };
 
   let defaults = {
+    source_languages: [],
     genres: [],
+    text_max_words: 5000,
   };
   const AUTO_PREVIEW_MAX_CHAPTERS = 20;
+  const TAB_STORAGE_KEY = "dich_truyen_active_tab";
+  const TEXT_STATE_STORAGE_KEY = "dich_truyen_text_state";
+  const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
+  const CJK_TEST_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
+  let textTranslateAbortController = null;
+  let textTranslationState = {
+    translatedText: "",
+    footnotesText: "",
+    detectedSourceLang: "",
+    chunksUsed: 0,
+  };
   let activeJobId = null;
   let activeTotalUnits = 0;
   let activeHasChapters = true;
@@ -52,6 +92,13 @@
   let lastLoggedKey = "";
   let activityEntries = [];
   let consecutivePollFailures = 0;
+
+  const SOURCE_LANG_LABELS = {
+    auto: "Tự động nhận diện",
+    vi_convert: "Truyện convert Hán Việt",
+    zh: "Tiếng Trung gốc (Raw)",
+    en: "Tiếng Anh (English)",
+  };
 
   const SPLIT_MODE_LABELS = {
     toc: "Tách theo Mục lục gốc",
@@ -66,6 +113,33 @@
     completed: "Hoàn thành",
     failed: "Lỗi",
   };
+
+  function formatCount(value) {
+    return Number(value || 0).toLocaleString("vi-VN");
+  }
+
+  function renderFileSummary({
+    title,
+    author = "",
+    filename = "",
+    sourceLang = "vi_convert",
+    splitMode,
+    totalUnits,
+    hasChapters = true,
+    wordCount = 0,
+    approxTokenCount = 0,
+    isInspect = false,
+  }) {
+    els.bookTitle.textContent = title + (author ? ` — ${author}` : "");
+    els.fileNameMeta.textContent = filename ? `(${filename})` : "";
+    const langLabel = SOURCE_LANG_LABELS[sourceLang] || sourceLang || "Truyện convert Hán Việt";
+    els.fileStats.textContent = `Ngôn ngữ: ${langLabel} • Số từ: ${formatCount(wordCount)} từ • Ước tính: ~${formatCount(approxTokenCount)} token`;
+    const unitLabel = hasChapters ? "chương" : "đoạn (chunk)";
+    els.splitInfo.textContent = isInspect
+      ? `${SPLIT_MODE_LABELS[splitMode] || splitMode} • Phát hiện ${totalUnits} ${unitLabel}`
+      : `${SPLIT_MODE_LABELS[splitMode] || splitMode} • ${totalUnits} mục`;
+    els.fileSummary.classList.remove("hidden");
+  }
 
   function updateRangeUI() {
     const isPartial = els.rangeModeSelect.value === "partial";
@@ -352,9 +426,11 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          source_lang: els.sourceLangSelect ? els.sourceLangSelect.value : "auto",
           genre: els.genreSelect.value,
           include_footnotes: els.footnotesCheckbox.checked,
           target_units: targetUnits,
+          custom_notes: els.fileCustomNotesInput ? els.fileCustomNotesInput.value : "",
         }),
       });
       const body = await res.json();
@@ -407,9 +483,22 @@
           const r = await fetch(`/api/jobs/${j.id}`);
           if (r.ok) {
             const d = await r.json();
-            els.bookTitle.textContent = d.job.title;
-            els.splitInfo.textContent = `${SPLIT_MODE_LABELS[d.job.split_mode] || d.job.split_mode} • ${d.job.total_units} mục`;
-            els.fileSummary.classList.remove("hidden");
+            if (els.sourceLangSelect && d.job.source_lang) {
+              els.sourceLangSelect.value = d.job.source_lang;
+            }
+            setNotesBox(els.fileNotesDetails, els.fileCustomNotesInput, d.job.custom_notes || "");
+            renderFileSummary({
+              title: d.job.title,
+              author: d.job.author,
+              filename: d.job.filename,
+              sourceLang: d.job.source_lang || "vi_convert",
+              splitMode: d.job.split_mode,
+              totalUnits: d.job.total_units,
+              hasChapters: d.job.has_chapters,
+              wordCount: d.job.word_count,
+              approxTokenCount: d.job.approx_token_count,
+              isInspect: false,
+            });
             els.startBtn.disabled = false;
             renderJobState(d);
             if (d.is_running) startPolling();
@@ -467,19 +556,239 @@
     });
   }
 
+  function setNotesBox(detailsEl, textareaEl, value) {
+    const val = value || "";
+    if (textareaEl) textareaEl.value = val;
+    if (detailsEl) detailsEl.open = Boolean(val.trim());
+  }
+
+  function populateSelectOptions(selectEl, items) {
+    if (!selectEl) return;
+    selectEl.innerHTML = "";
+    (items || []).forEach((item) => {
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      opt.textContent = item.label;
+      selectEl.appendChild(opt);
+    });
+  }
+
+  function switchTab(tabName) {
+    const isText = tabName === "text";
+    if (els.tabBtnFile) {
+      els.tabBtnFile.classList.toggle("active", !isText);
+      els.tabBtnFile.setAttribute("aria-selected", String(!isText));
+    }
+    if (els.tabBtnText) {
+      els.tabBtnText.classList.toggle("active", isText);
+      els.tabBtnText.setAttribute("aria-selected", String(isText));
+    }
+    if (els.fileTabPanel) els.fileTabPanel.classList.toggle("hidden", isText);
+    if (els.textTabPanel) els.textTabPanel.classList.toggle("hidden", !isText);
+    if (els.appContainer) els.appContainer.classList.toggle("wide-mode", isText);
+    try {
+      localStorage.setItem(TAB_STORAGE_KEY, isText ? "text" : "file");
+    } catch (_) {}
+  }
+
+  function countWordsAndTokensClient(text) {
+    if (!text) return { wordCount: 0, approxTokens: 0 };
+    const trimmed = text.trim();
+    if (!trimmed) return { wordCount: 0, approxTokens: 0 };
+
+    const totalChars = text.length;
+    let cjkChars = 0;
+    let totalWords = 0;
+
+    if (CJK_TEST_RE.test(text)) {
+      const cjkMatches = text.match(CJK_CHAR_RE);
+      cjkChars = cjkMatches ? cjkMatches.length : 0;
+      const nonCjkStripped = text.replace(CJK_CHAR_RE, " ").trim();
+      const nonCjkWords = nonCjkStripped ? nonCjkStripped.split(/\s+/).length : 0;
+      totalWords = cjkChars + nonCjkWords;
+    } else {
+      totalWords = trimmed.split(/\s+/).length;
+    }
+
+    if (totalWords === 0) return { wordCount: 0, approxTokens: 0 };
+
+    const nonCjkChars = Math.max(0, totalChars - cjkChars);
+    const nonCjkWords = Math.max(0, totalWords - cjkChars);
+    const nonCjkTokens =
+      nonCjkWords > 0
+        ? (nonCjkChars / 3.5 + nonCjkWords * 1.4) / 2.0
+        : nonCjkChars / 3.5;
+
+    return {
+      wordCount: totalWords,
+      approxTokens: Math.max(1, Math.round(cjkChars + nonCjkTokens)),
+    };
+  }
+
+  function showTextError(msg) {
+    if (!els.textErrorBox) return;
+    if (!msg) {
+      els.textErrorBox.textContent = "";
+      els.textErrorBox.classList.add("hidden");
+      return;
+    }
+    els.textErrorBox.textContent = msg;
+    els.textErrorBox.classList.remove("hidden");
+  }
+
+  function getTextCopyPayload() {
+    const body = (textTranslationState.translatedText || "").trim();
+    if (!body) return "";
+    const includeFootnotes = els.textFootnotesCheckbox ? els.textFootnotesCheckbox.checked : true;
+    const footnotes = (textTranslationState.footnotesText || "").trim();
+    if (includeFootnotes && footnotes) {
+      return `${body}\n\n---\nChú giải:\n${footnotes}`;
+    }
+    return body;
+  }
+
+  function saveTextStateToStorage() {
+    try {
+      const payload = {
+        text: els.textSourceInput ? els.textSourceInput.value : "",
+        sourceLang: els.textSourceLangSelect ? els.textSourceLangSelect.value : "auto",
+        genre: els.textGenreSelect ? els.textGenreSelect.value : "auto",
+        includeFootnotes: els.textFootnotesCheckbox ? els.textFootnotesCheckbox.checked : true,
+        customNotes: els.textCustomNotesInput ? els.textCustomNotesInput.value : "",
+        translatedText: textTranslationState.translatedText || "",
+        footnotesText: textTranslationState.footnotesText || "",
+        detectedSourceLang: textTranslationState.detectedSourceLang || "",
+        chunksUsed: textTranslationState.chunksUsed || 0,
+      };
+      localStorage.setItem(TEXT_STATE_STORAGE_KEY, JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function renderTextOutput() {
+    if (!els.textOutputContent) return;
+    const tr = (textTranslationState.translatedText || "").trim();
+    const fn = (textTranslationState.footnotesText || "").trim();
+    const hasOutput = Boolean(tr);
+
+    if (hasOutput) {
+      els.textOutputContent.textContent = tr;
+      els.textOutputContent.classList.remove("is-empty");
+    } else {
+      els.textOutputContent.textContent = "Bản dịch sẽ hiển thị tại đây...";
+      els.textOutputContent.classList.add("is-empty");
+    }
+
+    if (hasOutput && fn && (!els.textFootnotesCheckbox || els.textFootnotesCheckbox.checked)) {
+      els.textFootnotesContent.textContent = fn;
+      els.textFootnotesWrap.classList.remove("hidden");
+    } else {
+      els.textFootnotesContent.textContent = "";
+      els.textFootnotesWrap.classList.add("hidden");
+    }
+
+    if (els.textOutputMeta) {
+      if (hasOutput) {
+        const langLabel =
+          SOURCE_LANG_LABELS[textTranslationState.detectedSourceLang] ||
+          textTranslationState.detectedSourceLang ||
+          "";
+        const parts = [];
+        if (langLabel) parts.push(`Ngôn ngữ: ${langLabel}`);
+        if (textTranslationState.chunksUsed > 1) {
+          parts.push(`Chia ${textTranslationState.chunksUsed} phần dịch nối mạch`);
+        }
+        els.textOutputMeta.textContent = parts.join(" • ");
+      } else {
+        els.textOutputMeta.textContent = "";
+      }
+    }
+
+    if (els.textCopyBtn) els.textCopyBtn.disabled = !hasOutput;
+    if (els.textDownloadBtn) els.textDownloadBtn.disabled = !hasOutput;
+  }
+
+  function updateTextInputMetrics() {
+    if (!els.textSourceInput || !els.textLiveCounter) return;
+    const text = els.textSourceInput.value || "";
+    const maxWords = Number(defaults.text_max_words || 5000);
+    const { wordCount, approxTokens } = countWordsAndTokensClient(text);
+    const overLimit = wordCount > maxWords;
+
+    els.textLiveCounter.textContent = `${formatCount(wordCount)} / ${formatCount(maxWords)} từ • ~${formatCount(approxTokens)} token`;
+    els.textLiveCounter.classList.toggle("over-limit", overLimit);
+
+    if (els.textSourceInput) {
+      els.textSourceInput.placeholder = `Dán đoạn truyện Convert Hán Việt, Tiếng Trung gốc hoặc Tiếng Anh vào đây (tối đa ${formatCount(maxWords)} từ/ký tự Hán)...`;
+    }
+
+    if (overLimit) {
+      showTextError(
+        `Văn bản hiện có ${formatCount(wordCount)} từ/ký tự Hán, vượt giới hạn ${formatCount(maxWords)}. Vui lòng rút ngắn hoặc chuyển sang tab "Dịch File Truyện".`
+      );
+    } else if (els.textErrorBox && els.textErrorBox.dataset.limitError === "1") {
+      showTextError("");
+    }
+    if (els.textErrorBox) {
+      els.textErrorBox.dataset.limitError = overLimit ? "1" : "0";
+    }
+
+    if (els.textTranslateBtn && !textTranslateAbortController) {
+      els.textTranslateBtn.disabled = wordCount === 0 || overLimit;
+    }
+  }
+
+  function restoreTextStateFromStorage() {
+    try {
+      const raw = localStorage.getItem(TEXT_STATE_STORAGE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object") return;
+      if (els.textSourceInput && typeof saved.text === "string") {
+        els.textSourceInput.value = saved.text;
+      }
+      if (els.textSourceLangSelect && saved.sourceLang) {
+        els.textSourceLangSelect.value = saved.sourceLang;
+      }
+      if (els.textGenreSelect && saved.genre) {
+        els.textGenreSelect.value = saved.genre;
+      }
+      if (els.textFootnotesCheckbox && typeof saved.includeFootnotes === "boolean") {
+        els.textFootnotesCheckbox.checked = saved.includeFootnotes;
+      }
+      if (typeof saved.customNotes === "string") {
+        setNotesBox(els.textNotesDetails, els.textCustomNotesInput, saved.customNotes);
+      }
+      textTranslationState = {
+        translatedText: saved.translatedText || "",
+        footnotesText: saved.footnotesText || "",
+        detectedSourceLang: saved.detectedSourceLang || "",
+        chunksUsed: Number(saved.chunksUsed || 0),
+      };
+    } catch (_) {}
+  }
+
   async function init() {
     const res = await fetch("/api/defaults");
     if (res.ok) {
       defaults = await res.json();
-      (defaults.genres || []).forEach((g) => {
-        const opt = document.createElement("option");
-        opt.value = g.id;
-        opt.textContent = g.label;
-        els.genreSelect.appendChild(opt);
-      });
+      populateSelectOptions(els.sourceLangSelect, defaults.source_languages);
+      populateSelectOptions(els.genreSelect, defaults.genres);
+      populateSelectOptions(els.textSourceLangSelect, defaults.source_languages);
+      populateSelectOptions(els.textGenreSelect, defaults.genres);
     }
+    restoreTextStateFromStorage();
+    updateTextInputMetrics();
+    renderTextOutput();
     updateRangeUI();
     loadHistory();
+
+    let initialTab = "file";
+    try {
+      if (localStorage.getItem(TAB_STORAGE_KEY) === "text") {
+        initialTab = "text";
+      }
+    } catch (_) {}
+    switchTab(initialTab);
   }
 
   els.rangeModeSelect.addEventListener("change", updateRangeUI);
@@ -527,9 +836,22 @@
       } else {
         els.inspectStatus.textContent = "Đã phân tích xong.";
       }
-      els.bookTitle.textContent = data.title + (data.author ? ` — ${data.author}` : "");
-      els.splitInfo.textContent = `${SPLIT_MODE_LABELS[data.split_mode] || data.split_mode} • Phát hiện ${data.total_units} ${unitLabel}`;
-      els.fileSummary.classList.remove("hidden");
+      if (els.sourceLangSelect && data.source_lang) {
+        els.sourceLangSelect.value = data.source_lang;
+      }
+      setNotesBox(els.fileNotesDetails, els.fileCustomNotesInput, data.custom_notes || "");
+      renderFileSummary({
+        title: data.title,
+        author: data.author,
+        filename: data.filename,
+        sourceLang: data.source_lang || "vi_convert",
+        splitMode: data.split_mode,
+        totalUnits: data.total_units,
+        hasChapters: data.has_chapters,
+        wordCount: data.word_count,
+        approxTokenCount: data.approx_token_count,
+        isInspect: true,
+      });
       els.unitCountInput.max = String(data.total_units);
       if (parseInt(els.unitCountInput.value, 10) > data.total_units) {
         els.unitCountInput.value = String(data.total_units);
@@ -618,6 +940,158 @@
       refreshPdfPreview(activeJobId);
     }
   });
+
+  if (els.tabBtnFile) els.tabBtnFile.addEventListener("click", () => switchTab("file"));
+  if (els.tabBtnText) els.tabBtnText.addEventListener("click", () => switchTab("text"));
+
+  if (els.textSourceInput) {
+    els.textSourceInput.addEventListener("input", () => {
+      updateTextInputMetrics();
+      saveTextStateToStorage();
+    });
+  }
+  if (els.textSourceLangSelect) {
+    els.textSourceLangSelect.addEventListener("change", saveTextStateToStorage);
+  }
+  if (els.textGenreSelect) {
+    els.textGenreSelect.addEventListener("change", saveTextStateToStorage);
+  }
+  if (els.textFootnotesCheckbox) {
+    els.textFootnotesCheckbox.addEventListener("change", () => {
+      renderTextOutput();
+      saveTextStateToStorage();
+    });
+  }
+  if (els.textCustomNotesInput) {
+    els.textCustomNotesInput.addEventListener("input", saveTextStateToStorage);
+  }
+
+  if (els.textClearBtn) {
+    els.textClearBtn.addEventListener("click", () => {
+      if (textTranslateAbortController) {
+        textTranslateAbortController.abort();
+      }
+      if (els.textSourceInput) els.textSourceInput.value = "";
+      textTranslationState = {
+        translatedText: "",
+        footnotesText: "",
+        detectedSourceLang: "",
+        chunksUsed: 0,
+      };
+      showTextError("");
+      updateTextInputMetrics();
+      renderTextOutput();
+      saveTextStateToStorage();
+    });
+  }
+
+  if (els.textCancelBtn) {
+    els.textCancelBtn.addEventListener("click", () => {
+      if (textTranslateAbortController) {
+        textTranslateAbortController.abort();
+      }
+    });
+  }
+
+  if (els.textTranslateBtn) {
+    els.textTranslateBtn.addEventListener("click", async () => {
+      if (!els.textSourceInput || textTranslateAbortController) return;
+      const text = els.textSourceInput.value || "";
+      const maxWords = Number(defaults.text_max_words || 5000);
+      const { wordCount } = countWordsAndTokensClient(text);
+      if (wordCount === 0 || wordCount > maxWords) return;
+
+      showTextError("");
+      if (els.textErrorBox) els.textErrorBox.dataset.limitError = "0";
+      textTranslateAbortController = new AbortController();
+      els.textTranslateBtn.disabled = true;
+      els.textTranslateBtn.textContent = "Đang dịch...";
+      if (els.textCancelBtn) els.textCancelBtn.classList.remove("hidden");
+      if (els.textOutputMeta) els.textOutputMeta.textContent = "Đang gửi tới AI và xử lý bản dịch...";
+
+      try {
+        const res = await fetch("/api/translate-text", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: textTranslateAbortController.signal,
+          body: JSON.stringify({
+            text,
+            source_lang: els.textSourceLangSelect ? els.textSourceLangSelect.value : "auto",
+            genre: els.textGenreSelect ? els.textGenreSelect.value : "auto",
+            include_footnotes: els.textFootnotesCheckbox ? els.textFootnotesCheckbox.checked : true,
+            custom_notes: els.textCustomNotesInput ? els.textCustomNotesInput.value : "",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showTextError(data.detail || "Không thể dịch văn bản.");
+          if (els.textOutputMeta) els.textOutputMeta.textContent = "";
+          return;
+        }
+        textTranslationState = {
+          translatedText: data.translated_text || "",
+          footnotesText: data.footnotes_text || "",
+          detectedSourceLang: data.detected_source_lang || "",
+          chunksUsed: Number(data.chunks_used || 1),
+        };
+        renderTextOutput();
+        saveTextStateToStorage();
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          if (els.textOutputMeta) els.textOutputMeta.textContent = "Đã hủy yêu cầu dịch.";
+        } else {
+          showTextError("Lỗi kết nối server: " + (err ? err.message : String(err)));
+          if (els.textOutputMeta) els.textOutputMeta.textContent = "";
+        }
+      } finally {
+        textTranslateAbortController = null;
+        els.textTranslateBtn.textContent = "Dịch văn bản";
+        if (els.textCancelBtn) els.textCancelBtn.classList.add("hidden");
+        updateTextInputMetrics();
+      }
+    });
+  }
+
+  if (els.textCopyBtn) {
+    els.textCopyBtn.addEventListener("click", async () => {
+      const content = getTextCopyPayload();
+      if (!content) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(content);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = content;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          document.body.removeChild(ta);
+        }
+        els.textCopyBtn.textContent = "Đã sao chép!";
+        setTimeout(() => {
+          els.textCopyBtn.textContent = "Sao chép";
+        }, 1800);
+      } catch (err) {
+        alert("Không thể sao chép vào clipboard: " + err.message);
+      }
+    });
+  }
+
+  if (els.textDownloadBtn) {
+    els.textDownloadBtn.addEventListener("click", () => {
+      const content = getTextCopyPayload();
+      if (!content) return;
+      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "ban-dich-van-ban.txt";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+  }
 
   init();
 })();

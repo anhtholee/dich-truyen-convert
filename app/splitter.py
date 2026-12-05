@@ -7,20 +7,40 @@ from app.config import MAX_CHUNK_CHARS
 from app.models import ParsedDocument, RawChapter, SplitResult
 
 
+_EN_NUMBER_WORD = (
+    r"(?:One|Two|Three|Four|Five|Six|Seven|Eight|Nine|Ten|Eleven|Twelve|"
+    r"Thirteen|Fourteen|Fifteen|Sixteen|Seventeen|Eighteen|Nineteen|"
+    r"Twenty|Thirty|Forty|Fifty|Sixty|Seventy|Eighty|Ninety)"
+    r"(?:[-\s]+(?:One|Two|Three|Four|Five|Six|Seven|Eight|Nine))?"
+)
+_ZH_NUMBER = r"[零〇一二三四五六七八九十百千万两\d]+"
+
 _CHAPTER_RE = re.compile(
-    r"^\s*(?:"
-    r"(?:Quyển\s+[^\n:–—-]{1,30}\s*[-–—:]\s*)?"
-    r"(?:Chương|Hồi|Tiết|Phần|Chapter|Ch\.?)\s+"
-    r"(?:thứ\s+)?(?:\d+|[IVXLCDM]+|[MộtHaiBaBốnNămSáuBảyTámChínMườiLinhLẻMốtTưLămNhấtNhịTamTứNgũLụcThấtBátCửuThậpBáchThiênVạn\s]{1,25})"
-    r"(?:\s*[:.\-–—]\s*[^\n]{0,100}|\s+[^\n]{0,100})?"
-    r"|Đệ\s+(?:\d+|[NhấtNhịTamTứNgũLụcThấtBátCửuThậpBáchThiênVạn\s]{1,20})\s+(?:chương|hồi)(?:\s*[:.\-–—]?\s*[^\n]{0,100})?"
-    r"|(?:Văn án|Lời mở đầu|Mở đầu|Tự chương|Vĩ thanh|Hậu ký|Ngoại truyện(?:\s+\d+)?)(?:\s*[:.\-–—]\s*[^\n]{0,80})?"
-    r")\s*$",
+    rf"^\s*(?:"
+    # Vietnamese convert headings
+    rf"(?:Quyển\s+[^\n:–—-]{{1,30}}\s*[-–—:]\s*)?"
+    rf"(?:Chương|Hồi|Tiết|Phần|Chapter|Ch\.?)\s+"
+    rf"(?:thứ\s+)?(?:\d+|[IVXLCDM]+|[MộtHaiBaBốnNămSáuBảyTámChínMườiLinhLẻMốtTưLămNhấtNhịTamTứNgũLụcThấtBátCửuThậpBáchThiênVạn\s]{{1,25}})"
+    rf"(?:\s*[:.\-–—]\s*[^\n]{{0,100}}|\s+[^\n]{{0,100}})?"
+    rf"|Đệ\s+(?:\d+|[NhấtNhịTamTứNgũLụcThấtBátCửuThậpBáchThiênVạn\s]{{1,20}})\s+(?:chương|hồi)(?:\s*[:.\-–—]?\s*[^\n]{{0,100}})?"
+    rf"|(?:Văn án|Lời mở đầu|Mở đầu|Tự chương|Vĩ thanh|Hậu ký|Ngoại truyện(?:\s+\d+)?)(?:\s*[:.\-–—]\s*[^\n]{{0,80}})?"
+    # Chinese raw headings
+    rf"|(?:第\s*{_ZH_NUMBER}\s*[卷部篇]\s*[:：\-–—\s]*)?第\s*{_ZH_NUMBER}\s*[章节回節篇幕話话](?:\s*[:：.\-–—]\s*[^\n]{{0,100}}|\s+[^\n]{{0,100}})?"
+    rf"|(?:楔子|序章|序言|序幕|引子|引言|前言|终章|終章|尾声|尾聲|后记|後記|番外(?:\s*{_ZH_NUMBER})?)(?:\s*[:：.\-–—]\s*[^\n]{{0,80}})?"
+    # English headings
+    rf"|(?:(?:Book|Part|Volume|Act)\s+(?:\d+|[IVXLCDM]+|{_EN_NUMBER_WORD})\s*[:.\-–—]\s*)?"
+    rf"(?:Chapter|Ch\.?|Part|Book|Volume|Act)\s+(?:\d+|[IVXLCDM]+|{_EN_NUMBER_WORD})(?:\s*[:.\-–—]\s*[^\n]{{0,100}}|\s+[^\n]{{0,100}})?"
+    rf"|(?:Prologue|Epilogue|Prelude|Interlude(?:\s+(?:\d+|[IVXLCDM]+))?|Preface|Foreword|Afterword|Author'?s\s+Note)(?:\s*[:.\-–—]\s*[^\n]{{0,80}})?"
+    rf")\s*$",
     re.IGNORECASE,
 )
 
 _NUMBERED_CHAPTER_RE = re.compile(
-    r"^\s*(?:(?:Quyển\s+[^\n:–—-]{1,30}\s*[-–—:]\s*)?(?:Chương|Hồi|Chapter)\s+(?:thứ\s+)?(?:\d+|[IVXLCDM]+)|Đệ\s+)",
+    rf"^\s*(?:"
+    rf"(?:(?:Quyển\s+[^\n:–—-]{{1,30}}\s*[-–—:]\s*)?(?:Chương|Hồi|Chapter)\s+(?:thứ\s+)?(?:\d+|[IVXLCDM]+)|Đệ\s+)"
+    rf"|(?:第\s*{_ZH_NUMBER}\s*[卷部篇]\s*[:：\-–—\s]*)?第\s*{_ZH_NUMBER}\s*[章节回節篇幕話话]"
+    rf"|(?:(?:Book|Part|Volume|Act)\s+(?:\d+|[IVXLCDM]+|{_EN_NUMBER_WORD})\s*[:.\-–—]\s*)?(?:Chapter|Ch\.?|Part|Book|Volume|Act)\s+(?:\d+|[IVXLCDM]+|{_EN_NUMBER_WORD})\b"
+    rf")",
     re.IGNORECASE,
 )
 
@@ -30,7 +50,7 @@ def _is_valid_heading_line(line: str) -> bool:
     if not s or len(s) > 120:
         return False
     # Reject lines that look like mid-sentence prose or dialogue
-    if s.endswith((",", ";", "…")) or s.startswith(('"', "“", "‘", "-", "—")):
+    if s.endswith((",", ";", "…", "，", "；", "。", "、")) or s.startswith(('"', "“", "‘", "-", "—", "「", "『")):
         return False
     return bool(_CHAPTER_RE.match(s))
 
@@ -193,7 +213,7 @@ def split_by_length(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[RawChap
     return chunks
 
 
-def split_novel(doc: ParsedDocument) -> SplitResult:
+def split_novel(doc: ParsedDocument, max_chunk_chars: int = MAX_CHUNK_CHARS) -> SplitResult:
     """
     3-tier chapter splitting:
       1. TOC chapters from original file if valid
@@ -221,7 +241,7 @@ def split_novel(doc: ParsedDocument) -> SplitResult:
         return SplitResult(split_mode="regex", has_chapters=True, chapters=regex_chapters)
 
     # Tier 3: Length chunks
-    chunks = split_by_length(doc.full_text)
+    chunks = split_by_length(doc.full_text, max_chars=max_chunk_chars)
     return SplitResult(split_mode="chunk", has_chapters=False, chapters=chunks)
 
 

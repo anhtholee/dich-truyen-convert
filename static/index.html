@@ -3,16 +3,22 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Dịch Truyện convert</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <title>Dịch Truyện convert • Trung • Anh</title>
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
-  <main class="container">
+  <main id="appContainer" class="container">
     <header class="header">
-      <h1>Dịch Truyện convert</h1>
-      <p class="subtitle">Chuyển bản convert thô sang tiếng Việt mượt mà, giữ mạch văn và xưng hô nhất quán.</p>
+      <h1>Dịch Truyện</h1>
+      <p class="subtitle">Dịch mượt tiểu thuyết Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh sang tiếng Việt chuẩn văn học, giữ mạch văn và xưng hô nhất quán.</p>
     </header>
 
+    <nav class="tab-bar" role="tablist" aria-label="Chế độ dịch">
+      <button id="tabBtnFile" type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="file">Dịch File Truyện</button>
+      <button id="tabBtnText" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="text">Dịch Văn Bản</button>
+    </nav>
+
+    <div id="fileTabPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnFile">
     <!-- 1. Tải file & Cấu hình -->
     <section class="card">
       <div class="section-title">1. Chọn file truyện &amp; Cấu hình dịch</div>
@@ -26,16 +32,27 @@
       </div>
 
       <div id="fileSummary" class="file-summary hidden">
-        <div><strong id="bookTitle"></strong></div>
+        <div class="summary-title-row">
+          <strong id="bookTitle"></strong>
+          <span id="fileNameMeta" class="muted file-name-meta"></span>
+        </div>
+        <div id="fileStats" class="file-stats"></div>
         <div id="splitInfo" class="muted"></div>
       </div>
 
-      <div class="grid-3">
+      <div class="grid-2">
+        <div class="field">
+          <label for="sourceLangSelect">Ngôn ngữ gốc <span class="muted">(Tự nhận diện khi tải file)</span></label>
+          <select id="sourceLangSelect"></select>
+        </div>
+
         <div class="field">
           <label for="genreSelect">Thể loại / Văn phong <span class="muted">(Tùy chọn)</span></label>
           <select id="genreSelect"></select>
         </div>
+      </div>
 
+      <div class="grid-2">
         <div class="field">
           <label for="rangeModeSelect">Phạm vi dịch <span class="muted">(Tùy chọn)</span></label>
           <select id="rangeModeSelect">
@@ -49,6 +66,18 @@
           <input id="unitCountInput" type="number" min="1" value="3" />
         </div>
       </div>
+
+      <details id="fileNotesDetails" class="notes-collapsible">
+        <summary class="notes-summary">Tên nhân vật &amp; Ghi chú bắt buộc <span class="muted">(Tùy chọn)</span></summary>
+        <div class="notes-body">
+          <textarea
+            id="fileCustomNotesInput"
+            class="notes-textarea"
+            rows="3"
+            placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng (VD: Giữ nguyên tên riêng phương Tây, gọi sư phụ là Sư tôn)..."
+          ></textarea>
+        </div>
+      </details>
 
       <div class="row-between">
         <label class="checkbox-label">
@@ -130,8 +159,83 @@
       </div>
       <ul id="historyList" class="history-list"></ul>
     </section>
+    </div>
+
+    <!-- Tab 2: Dịch Văn Bản trực tiếp -->
+    <div id="textTabPanel" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnText">
+      <section class="card">
+        <div class="section-title">Cấu hình dịch văn bản</div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="textSourceLangSelect">Ngôn ngữ gốc</label>
+            <select id="textSourceLangSelect"></select>
+          </div>
+          <div class="field">
+            <label for="textGenreSelect">Thể loại / Văn phong <span class="muted">(Tùy chọn)</span></label>
+            <select id="textGenreSelect"></select>
+          </div>
+        </div>
+        <label class="checkbox-label">
+          <input id="textFootnotesCheckbox" type="checkbox" checked />
+          <span>Kèm Chú giải (Footnotes) thuật ngữ/điển cố</span>
+        </label>
+
+        <details id="textNotesDetails" class="notes-collapsible notes-collapsible-compact">
+          <summary class="notes-summary">Tên nhân vật &amp; Ghi chú bắt buộc <span class="muted">(Tùy chọn)</span></summary>
+          <div class="notes-body">
+            <textarea
+              id="textCustomNotesInput"
+              class="notes-textarea"
+              rows="3"
+              placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng cho đoạn văn này..."
+            ></textarea>
+          </div>
+        </details>
+      </section>
+
+      <div class="text-translator-grid">
+        <section class="card text-pane">
+          <div class="row-between pane-header">
+            <div class="section-title">Văn bản gốc</div>
+            <button id="textClearBtn" type="button" class="btn btn-small btn-outline">Xóa</button>
+          </div>
+          <textarea
+            id="textSourceInput"
+            class="text-input-area"
+            rows="16"
+            placeholder="Dán đoạn truyện Convert Hán Việt, Tiếng Trung gốc hoặc Tiếng Anh vào đây (tối đa 5.000 từ/ký tự Hán)..."
+          ></textarea>
+          <div id="textErrorBox" class="error-box hidden"></div>
+          <div class="row-between pane-footer">
+            <div class="text-counter-wrap">
+              <span id="textLiveCounter" class="muted">0 / 5.000 từ • ~0 token</span>
+            </div>
+            <div class="actions">
+              <button id="textCancelBtn" type="button" class="btn btn-secondary hidden">Hủy</button>
+              <button id="textTranslateBtn" type="button" class="btn btn-primary" disabled>Dịch văn bản</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card text-pane">
+          <div class="row-between pane-header">
+            <div class="section-title">Bản dịch tiếng Việt</div>
+            <div class="actions">
+              <button id="textCopyBtn" type="button" class="btn btn-small btn-outline" disabled>Sao chép</button>
+              <button id="textDownloadBtn" type="button" class="btn btn-small btn-outline" disabled>Tải .txt</button>
+            </div>
+          </div>
+          <div id="textOutputMeta" class="text-output-meta muted"></div>
+          <div id="textOutputContent" class="text-output-box is-empty">Bản dịch sẽ hiển thị tại đây...</div>
+          <div id="textFootnotesWrap" class="text-footnotes-box hidden">
+            <div class="text-footnotes-title">Chú giải</div>
+            <div id="textFootnotesContent" class="text-footnotes-content"></div>
+          </div>
+        </section>
+      </div>
+    </div>
   </main>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>
