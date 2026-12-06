@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Dịch Truyện convert • Trung • Anh</title>
-  <link rel="stylesheet" href="/static/styles.css?v=12" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <main id="appContainer" class="container">
@@ -40,17 +40,25 @@
         <div id="splitInfo" class="muted"></div>
       </div>
 
-      <div class="grid-2">
+      <div class="grid-3">
+        <div class="field">
+          <label for="modelPresetSelect">Mô hình dịch</label>
+          <select id="modelPresetSelect"></select>
+        </div>
+
         <div class="field">
           <label for="sourceLangSelect">Ngôn ngữ gốc <span class="muted">(Tự nhận diện khi tải file)</span></label>
           <select id="sourceLangSelect"></select>
         </div>
 
-        <div class="field">
+        <div class="field" id="fileGenreField">
           <label for="genreSelect">Thể loại / Văn phong <span class="muted">(Tùy chọn)</span></label>
           <select id="genreSelect"></select>
         </div>
       </div>
+
+      <div id="fileModelHint" class="model-hint muted hidden"></div>
+      <div id="fileCompatWarning" class="warning-box hidden"></div>
 
       <div class="grid-2">
         <div class="field">
@@ -76,11 +84,12 @@
             rows="3"
             placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng (VD: Giữ nguyên tên riêng phương Tây, gọi sư phụ là Sư tôn)..."
           ></textarea>
+          <div id="fileNotesFormatWarning" class="notes-format-warning hidden"></div>
         </div>
       </details>
 
       <div class="row-between">
-        <label class="checkbox-label">
+        <label class="checkbox-label" id="fileFootnotesLabel">
           <input id="footnotesCheckbox" type="checkbox" checked />
           <span>Kèm Chú giải (Footnotes) thuật ngữ/điển cố cuối mỗi chương</span>
         </label>
@@ -165,17 +174,23 @@
     <div id="textTabPanel" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnText">
       <section class="card">
         <div class="section-title">Cấu hình dịch văn bản</div>
-        <div class="grid-2">
+        <div class="grid-3">
+          <div class="field">
+            <label for="textModelPresetSelect">Mô hình dịch</label>
+            <select id="textModelPresetSelect"></select>
+          </div>
           <div class="field">
             <label for="textSourceLangSelect">Ngôn ngữ gốc</label>
             <select id="textSourceLangSelect"></select>
           </div>
-          <div class="field">
+          <div class="field" id="textGenreField">
             <label for="textGenreSelect">Thể loại / Văn phong <span class="muted">(Tùy chọn)</span></label>
             <select id="textGenreSelect"></select>
           </div>
         </div>
-        <label class="checkbox-label">
+        <div id="textModelHint" class="model-hint muted hidden"></div>
+        <div id="textCompatWarning" class="warning-box hidden"></div>
+        <label class="checkbox-label" id="textFootnotesLabel">
           <input id="textFootnotesCheckbox" type="checkbox" checked />
           <span>Kèm Chú giải (Footnotes) thuật ngữ/điển cố</span>
         </label>
@@ -189,6 +204,7 @@
               rows="3"
               placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng cho đoạn văn này..."
             ></textarea>
+            <div id="textNotesFormatWarning" class="notes-format-warning hidden"></div>
           </div>
         </details>
       </section>
@@ -225,7 +241,10 @@
               <button id="textDownloadBtn" type="button" class="btn btn-small btn-outline" disabled>Tải .txt</button>
             </div>
           </div>
-          <div id="textOutputMeta" class="text-output-meta muted"></div>
+          <div class="row-between text-output-meta-row">
+            <span id="textOutputMeta" class="text-output-meta muted"></span>
+            <span id="textElapsedTime" class="text-elapsed-time muted"></span>
+          </div>
           <div id="textOutputContent" class="text-output-box is-empty">Bản dịch sẽ hiển thị tại đây...</div>
           <div id="textFootnotesWrap" class="text-footnotes-box hidden">
             <div class="text-footnotes-title">Chú giải</div>
@@ -236,6 +255,6 @@
     </div>
   </main>
 
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

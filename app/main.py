@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import os
+import queue
 import re
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -22,7 +27,9 @@ from app.config import (
     get_env_ai_config,
     get_env_api_key,
     get_max_chunk_chars,
+    get_public_model_presets,
     get_text_translation_max_words,
+    resolve_model_preset,
 )
 from app.exporters import export_novel
 from app.parsers import SUPPORTED_EXTENSIONS, parse_novel_file
@@ -40,6 +47,7 @@ worker_manager = TranslationWorkerManager(storage)
 
 
 class StartJobRequest(BaseModel):
+    model_preset: Optional[str] = None
     provider: Optional[str] = None
     model: Optional[str] = None
     base_url: Optional[str] = None
@@ -53,10 +61,22 @@ class StartJobRequest(BaseModel):
 
 class TranslateTextRequest(BaseModel):
     text: str
+    model_preset: Optional[str] = None
     source_lang: str = "auto"
     genre: str = "auto"
     include_footnotes: bool = True
     custom_notes: str = ""
+
+
+def _validate_model_source_lang(model_spec: dict, source_lang: str) -> None:
+    if source_lang not in model_spec.get("supported_source_langs", ["auto", "vi_convert", "zh", "en"]):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Mô hình {model_spec['label']} chỉ hỗ trợ Tiếng Trung gốc và Tiếng Anh, "
+                "không hỗ trợ dịch truyện Convert Hán Việt. Vui lòng chọn Gemini hoặc Gemma 3 4B."
+            ),
+        )
 
 
 def _resolve_api_key(provider: str, provided_key: str) -> str:
@@ -79,6 +99,7 @@ def serve_index():
 @app.get("/api/defaults")
 def get_defaults():
     return {
+        "models": get_public_model_presets(env_ai_config=get_env_ai_config()),
         "source_languages": [{"id": k, "label": v} for k, v in SOURCE_LANG_LABELS.items()],
         "genres": [{"id": k, "label": v} for k, v in GENRE_LABELS.items()],
         "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
@@ -86,8 +107,7 @@ def get_defaults():
     }
 
 
-@app.post("/api/translate-text")
-def translate_text_endpoint(payload: TranslateTextRequest):
+def _prepare_translate_text(payload: TranslateTextRequest) -> dict:
     clean = (payload.text or "").strip()
     if not clean:
         raise HTTPException(status_code=400, detail="Vui lòng nhập đoạn văn bản cần dịch.")
@@ -107,39 +127,161 @@ def translate_text_endpoint(payload: TranslateTextRequest):
         )
 
     source_lang = payload.source_lang if payload.source_lang in SOURCE_LANG_LABELS else "auto"
-    genre = payload.genre if payload.genre in GENRE_LABELS else "auto"
+    effective_lang = detect_source_language([clean]) if source_lang == "auto" else source_lang
 
-    provider, model, base_url = get_env_ai_config()
+    model_spec = resolve_model_preset(payload.model_preset, env_ai_config=get_env_ai_config())
+    _validate_model_source_lang(model_spec, effective_lang)
+
+    genre = payload.genre if payload.genre in GENRE_LABELS else "auto"
+    provider = model_spec["provider"]
+    model = model_spec["model"]
+    base_url = model_spec["base_url"]
     resolved_key = get_env_api_key(provider)
+    if provider == "openai_compatible" and base_url and not resolved_key:
+        resolved_key = "ollama"
     if not resolved_key and not base_url:
         raise HTTPException(
             status_code=400,
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
 
+    return {
+        "clean": clean,
+        "word_count": word_count,
+        "approx_token_count": approx_token_count,
+        "effective_lang": effective_lang,
+        "genre": genre,
+        "model_spec": model_spec,
+        "provider": provider,
+        "model": model,
+        "base_url": base_url,
+        "resolved_key": resolved_key,
+    }
+
+
+@app.post("/api/translate-text")
+def translate_text_endpoint(payload: TranslateTextRequest):
+    prep = _prepare_translate_text(payload)
+    model_spec = prep["model_spec"]
+
+    t0 = time.perf_counter()
     try:
         result = translate_text(
-            text=clean,
-            provider=provider,
-            model=model,
-            base_url=base_url,
-            api_key=resolved_key,
-            source_lang=source_lang,
-            genre=genre,
+            text=prep["clean"],
+            provider=prep["provider"],
+            model=prep["model"],
+            base_url=prep["base_url"],
+            api_key=prep["resolved_key"],
+            source_lang=prep["effective_lang"],
+            genre=prep["genre"],
             include_footnotes=payload.include_footnotes,
             custom_notes=payload.custom_notes,
+            prompt_profile=model_spec["prompt_profile"],
+            sampling_options=model_spec.get("sampling_options"),
+            model_spec=model_spec,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    elapsed_seconds = round(time.perf_counter() - t0, 2)
 
     return {
         "translated_text": result["translated_text"],
         "footnotes_text": result["footnotes_text"],
         "detected_source_lang": result["detected_source_lang"],
-        "word_count": word_count,
-        "approx_token_count": approx_token_count,
+        "word_count": prep["word_count"],
+        "approx_token_count": prep["approx_token_count"],
         "chunks_used": result["chunks_used"],
+        "elapsed_seconds": elapsed_seconds,
     }
+
+
+@app.post("/api/translate-text/stream")
+async def translate_text_stream_endpoint(payload: TranslateTextRequest, request: Request):
+    prep = _prepare_translate_text(payload)
+    model_spec = prep["model_spec"]
+
+    stop_event = threading.Event()
+    event_q: queue.Queue[Optional[dict]] = queue.Queue()
+    t0 = time.perf_counter()
+
+    def _run_stream() -> None:
+        try:
+            result = translate_text(
+                text=prep["clean"],
+                provider=prep["provider"],
+                model=prep["model"],
+                base_url=prep["base_url"],
+                api_key=prep["resolved_key"],
+                source_lang=prep["effective_lang"],
+                genre=prep["genre"],
+                include_footnotes=payload.include_footnotes,
+                custom_notes=payload.custom_notes,
+                prompt_profile=model_spec["prompt_profile"],
+                sampling_options=model_spec.get("sampling_options"),
+                model_spec=model_spec,
+                stop_event=stop_event,
+                on_event=lambda ev: event_q.put(ev),
+            )
+            elapsed_seconds = round(time.perf_counter() - t0, 2)
+            event_q.put(
+                {
+                    "type": "done",
+                    "translated_text": result["translated_text"],
+                    "footnotes_text": result["footnotes_text"],
+                    "detected_source_lang": result["detected_source_lang"],
+                    "word_count": prep["word_count"],
+                    "approx_token_count": prep["approx_token_count"],
+                    "chunks_used": result["chunks_used"],
+                    "elapsed_seconds": elapsed_seconds,
+                }
+            )
+        except InterruptedError:
+            pass
+        except Exception as exc:
+            elapsed_seconds = round(time.perf_counter() - t0, 2)
+            event_q.put(
+                {
+                    "type": "error",
+                    "detail": str(exc),
+                    "elapsed_seconds": elapsed_seconds,
+                }
+            )
+        finally:
+            event_q.put(None)
+
+    worker_thread = threading.Thread(
+        target=_run_stream,
+        name="text-stream-translator",
+        daemon=True,
+    )
+    worker_thread.start()
+
+    async def _ndjson_generator():
+        try:
+            while True:
+                emitted = False
+                while True:
+                    try:
+                        ev = event_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if ev is None:
+                        return
+                    yield json.dumps(ev, ensure_ascii=False) + "\n"
+                    emitted = True
+                if await request.is_disconnected():
+                    stop_event.set()
+                    return
+                if not emitted:
+                    await asyncio.sleep(0.05)
+        finally:
+            stop_event.set()
+
+    return StreamingResponse(
+        _ndjson_generator(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/jobs")
@@ -203,6 +345,7 @@ async def inspect_file(file: UploadFile = File(...)):
             "word_count": existing_job.get("word_count", 0),
             "approx_token_count": existing_job.get("approx_token_count", 0),
             "custom_notes": existing_job.get("custom_notes", ""),
+            "model_preset": existing_job.get("model_preset") or "default",
             "sample_titles": [c["title"] for c in chapters[:5]],
             "resumed": True,
             "completed_units": audit["valid_completed_units"],
@@ -277,24 +420,34 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
 
-    env_provider, env_model, env_base_url = get_env_ai_config()
-    provider = (payload.provider or "").strip() or env_provider
-    model = (payload.model or "").strip() or env_model
-    base_url = env_base_url if payload.base_url is None else payload.base_url.strip()
+    # Also update source_lang / genre / include_footnotes / custom_notes / model_preset and restore recent history visibility
+    effective_lang = (
+        payload.source_lang
+        if payload.source_lang in {"vi_convert", "zh", "en"}
+        else (job.get("source_lang") or "vi_convert")
+    )
+    model_spec = resolve_model_preset(
+        payload.model_preset,
+        provider=payload.provider,
+        model=payload.model,
+        base_url=payload.base_url,
+        env_ai_config=get_env_ai_config(),
+    )
+    _validate_model_source_lang(model_spec, effective_lang)
+
+    provider = model_spec["provider"]
+    model = model_spec["model"]
+    base_url = model_spec["base_url"]
 
     resolved_key = _resolve_api_key(provider, payload.api_key)
+    if provider == "openai_compatible" and base_url and not resolved_key:
+        resolved_key = "ollama"
     if not resolved_key and not base_url:
         raise HTTPException(
             status_code=400,
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
 
-    # Also update source_lang / genre / include_footnotes / custom_notes and restore recent history visibility
-    effective_lang = (
-        payload.source_lang
-        if payload.source_lang in {"vi_convert", "zh", "en"}
-        else (job.get("source_lang") or "vi_convert")
-    )
     effective_notes = (
         payload.custom_notes.strip()
         if payload.custom_notes is not None
@@ -302,8 +455,15 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
     )
     with storage._lock, storage._connect() as conn:
         conn.execute(
-            "UPDATE jobs SET source_lang = ?, genre = ?, include_footnotes = ?, custom_notes = ?, hidden_in_history = 0 WHERE id = ?",
-            (effective_lang, payload.genre, 1 if payload.include_footnotes else 0, effective_notes, job_id),
+            "UPDATE jobs SET source_lang = ?, genre = ?, include_footnotes = ?, custom_notes = ?, model_preset = ?, hidden_in_history = 0 WHERE id = ?",
+            (
+                effective_lang,
+                payload.genre,
+                1 if payload.include_footnotes else 0,
+                effective_notes,
+                model_spec["id"],
+                job_id,
+            ),
         )
 
     # Re-queue failed, interrupted, and broken/empty completed chapters before starting
@@ -318,6 +478,7 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
         provider=provider,
         model=model,
         base_url=base_url,
+        model_preset=model_spec["id"],
     )
     return {"ok": True, "job_id": job_id}
 

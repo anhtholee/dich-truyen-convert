@@ -1,0 +1,635 @@
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from app.config import load_skill_rules
+
+SOURCE_LANG_LABELS = {
+    "auto": "Tự động nhận diện",
+    "vi_convert": "Truyện convert Hán Việt",
+    "zh": "Tiếng Trung gốc (Raw)",
+    "en": "Tiếng Anh (English)",
+}
+
+GENRE_LABELS = {
+    "auto": "Tự động nhận diện thể loại từ nội dung",
+    "tien_hiep": "Tiên hiệp / Huyền huyễn (văn phong cổ kính, tráng lệ, Hán Việt chuẩn xác)",
+    "kiem_hiep": "Kiếm hiệp / Cổ trang (hào sảng, giang hồ, cổ phong tự nhiên)",
+    "quyen_muu": "Quyền mưu / Lịch sử (uy nghiêm, súc tích, chuẩn mực triều chính)",
+    "do_thi": "Đô thị / Đời thường / Hài hước (tự nhiên, gãy gọn, khẩu ngữ đời thường)",
+    "ngon_tinh": "Ngôn tình / Tâm lý (tinh tế, giàu cảm xúc, mượt mà)",
+    "khoa_huyen": "Khoa huyễn / Mạt thế (mạch lạc, dứt khoát, thuật ngữ hiện đại)",
+    "fantasy": "Fantasy / Kỳ ảo phương Tây (hùng tráng, huyền bí, thuật ngữ ma pháp chuẩn xác)",
+    "trinh_tham": "Trinh thám / Kinh dị / Giật gân (sắc bén, kịch tính, dồn dập)",
+    "van_hoc": "Văn học / Đời sống / Lịch sử phương Tây (tinh tế, giàu chất văn, tự nhiên)",
+}
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_PAIR_SEP_RE = re.compile(r"\s*(?:=|＝|->|→|=>)\s*")
+
+
+@dataclass
+class PromptPayload:
+    system_prompt: Optional[str]
+    user_prompt: str
+
+
+@dataclass
+class ParsedChunk:
+    translated_title: str
+    translated_text: str
+    footnotes_text: str
+    glossary_updates: dict[str, dict[str, str]]
+
+
+def strip_think_tags(text: str) -> str:
+    """Remove accidental <think>...</think> reasoning blocks emitted by local models like Qwen3."""
+    return _THINK_BLOCK_RE.sub("", text or "").strip()
+
+
+def extract_tag(text: str, tag: str) -> str:
+    pattern = re.compile(rf"<{tag}>\s*(.*?)\s*</{tag}>", re.DOTALL | re.IGNORECASE)
+    match = pattern.search(text or "")
+    return match.group(1).strip() if match else ""
+
+
+def parse_terminology_pairs(custom_notes: str) -> list[tuple[str, str]]:
+    """Parse 'Source = Target' lines from custom_notes, stripping list bullets and parenthetical hints."""
+    pairs: list[tuple[str, str]] = []
+    for raw_line in (custom_notes or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        line = re.sub(r"^[-*•]\s*", "", line).strip()
+        parts = _PAIR_SEP_RE.split(line, maxsplit=1)
+        if len(parts) != 2 and (":" in line or "：" in line):
+            parts = [p.strip() for p in re.split(r"[:：]", line, maxsplit=1)]
+        if len(parts) != 2:
+            continue
+        src = parts[0].strip()
+        dst_raw = parts[1].strip()
+        # Strip inline explanatory notes such as "Lâm Phong (nam chính, xưng Ta - Ngươi)"
+        dst = re.sub(r"\s*[\(（][^\)）]*[\)）]\s*$", "", dst_raw).strip() or dst_raw
+        if not src or not dst or len(src) > 40:
+            continue
+        pairs.append((src, dst))
+    return pairs
+
+
+def filter_terminology_for_text(
+    pairs: list[tuple[str, str]],
+    text: str,
+    source_lang: str,
+) -> list[tuple[str, str]]:
+    """Return deduplicated (src, dst) pairs whose source term appears in text."""
+    if not pairs or not text:
+        return []
+    is_cjk_source = source_lang == "zh"
+    text_cmp = text if is_cjk_source else text.lower()
+    seen: set[str] = set()
+    matched: list[tuple[str, str]] = []
+    for src, dst in pairs:
+        key = src if is_cjk_source else src.lower()
+        if key in seen:
+            continue
+        if key in text_cmp:
+            seen.add(key)
+            matched.append((src, dst))
+    return matched
+
+
+def filter_custom_notes_for_text(custom_notes: str, text: str, source_lang: str) -> str:
+    """Keep all freeform rules verbatim while filtering 'Src = Dst' pair lines to terms present in text."""
+    raw = (custom_notes or "").strip()
+    if not raw:
+        return ""
+    is_cjk_source = source_lang == "zh"
+    text_cmp = text if is_cjk_source else (text or "").lower()
+    kept: list[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        stripped_bullet = re.sub(r"^[-*•]\s*", "", line).strip()
+        parts = _PAIR_SEP_RE.split(stripped_bullet, maxsplit=1)
+        if len(parts) != 2 and (":" in stripped_bullet or "：" in stripped_bullet):
+            parts = [p.strip() for p in re.split(r"[:：]", stripped_bullet, maxsplit=1)]
+        if len(parts) == 2 and parts[0].strip() and parts[1].strip() and len(parts[0].strip()) <= 40:
+            src_key = parts[0].strip() if is_cjk_source else parts[0].strip().lower()
+            if src_key in text_cmp:
+                kept.append(line)
+        else:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+class PromptProfile:
+    """Base prompt profile abstraction so different model families can plug in cleanly."""
+
+    name: str = "base"
+    needs_separate_chapter_title_call: bool = False
+    supports_glossary: bool = True
+    supports_footnotes: bool = True
+    supports_genre: bool = True
+
+    def build_chunk_prompt(
+        self,
+        *,
+        genre: str,
+        include_footnotes: bool,
+        title: str,
+        source_chunk: str,
+        glossary_text: str,
+        source_lang: str,
+        custom_notes: str = "",
+        previous_tail: str = "",
+        include_title: bool = True,
+        include_glossary: bool = True,
+    ) -> PromptPayload:
+        raise NotImplementedError
+
+    def parse_chunk_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        include_footnotes: bool,
+    ) -> ParsedChunk:
+        raise NotImplementedError
+
+    def build_title_prompt(
+        self,
+        *,
+        title: str,
+        author: str,
+        source_lang: str,
+        genre: str,
+        custom_notes: str = "",
+    ) -> PromptPayload:
+        raise NotImplementedError
+
+    def parse_title_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        fallback_author: str,
+    ) -> tuple[str, str]:
+        raise NotImplementedError
+
+
+class LiteraryLLMProfile(PromptProfile):
+    """Rich literary prompt with XML structure, style instructions, footnotes, and auto-glossary (Gemini, Qwen3)."""
+
+    name = "literary_llm"
+    needs_separate_chapter_title_call = False
+    supports_glossary = True
+    supports_footnotes = True
+    supports_genre = True
+
+    def build_system_prompt(
+        self,
+        genre: str,
+        include_footnotes: bool,
+        source_lang: str = "vi_convert",
+        include_title: bool = True,
+        include_glossary: bool = True,
+    ) -> str:
+        genre_desc = GENRE_LABELS.get(genre, GENRE_LABELS["auto"])
+
+        if source_lang == "zh":
+            role_and_rules = (
+                "Bạn là dịch giả văn học Trung - Việt chuyên nghiệp.\n"
+                "NGUYÊN TẮC DỊCH TIẾNG TRUNG GỐC:\n"
+                "- Dịch trực tiếp (Giản/Phồn thể) sang tiếng Việt mượt mà, giàu hình ảnh, giữ trọn thần thái và đủ ý, không cắt xén.\n"
+                "- Không để sót chữ Hán; chuyển âm Hán Việt chuẩn cho tên riêng, địa danh, chiêu thức, cảnh giới, chức quan; không dịch word-by-word.\n"
+                "- Chia đoạn hợp lý, xuống dòng mỗi lượt thoại; giữ nhất quán xưng hô (Ta–Ngươi, Huynh–Đệ, Tôi–Anh/Cô...)."
+            )
+            glossary_example = '{"characters": {"林风": "Lâm Phong (Ta-Ngươi)"}, "terms": {"灵气": "Linh khí"}}'
+        elif source_lang == "en":
+            role_and_rules = (
+                "Bạn là dịch giả văn học Anh - Việt chuyên nghiệp.\n"
+                "NGUYÊN TẮC DỊCH TIẾNG ANH:\n"
+                "- Dịch thoát ý, tự nhiên, tránh dịch máy/lạm dụng bị động ('bị/được') hay lặp đại từ ('anh ấy/cô ấy') khi đã rõ chủ ngữ.\n"
+                "- Chuyển ngữ thành ngữ, tiếng lóng, phrasal verbs theo ngữ nghĩa tiếng Việt tương đương; giữ trọn ý, không cắt xén.\n"
+                "- Giữ tên riêng phương Tây chuẩn mực; chia đoạn hợp lý, xuống dòng mỗi lượt thoại; xưng hô nhất quán."
+            )
+            glossary_example = '{"characters": {"Arthur": "Arthur (Ta-Ngươi)"}, "terms": {"Arcane Citadel": "Thành Cổ Bí Thuật"}}'
+        else:
+            role_and_rules = (
+                "Bạn là biên tập viên tiểu thuyết Trung - Việt chuyên nghiệp (chuyển bản Hán Việt convert thô sang tiếng Việt văn học).\n"
+                "NGUYÊN TẮC BIÊN TẬP CONVERT:\n"
+                "- Loại bỏ trợ từ convert thừa ('đích, địa, liễu, tại, đem/bả, một cái...'); đảo trật tự ngữ pháp Hán văn ngược thành thuần Việt tự nhiên.\n"
+                "- Giữ trọn tình tiết, lời thoại và ý nghĩa; không cắt xén hay bình luận ngoài lề.\n"
+                "- Chia đoạn mạch lạc, xuống dòng mỗi lượt thoại, dùng từ Hán Việt đúng chỗ, xưng hô nhất quán theo vai vế."
+            )
+            glossary_example = '{"characters": {"Tên": "Vai/xưng hô"}, "terms": {"Thuật ngữ": "Cách dịch"}}'
+
+        genre_rule = f"\nThể loại ưu tiên: {genre_desc}." if (genre and genre != "auto") else ""
+        notes_rule = "\nTuân thủ tuyệt đối 'QUY TẮC BẮT BUỘC' và 'Bảng thuật ngữ' (nếu có)."
+
+        need_xml = include_title or include_footnotes or include_glossary
+        if not need_xml:
+            return (
+                f"{role_and_rules}{genre_rule}{notes_rule}\n"
+                "Đầu ra: Chỉ trả về DUY NHẤT văn bản đã dịch tiếng Việt, không thẻ XML, không markdown, không giải thích."
+            )
+
+        schema_parts: list[str] = []
+        extra_rules: list[str] = []
+        if include_title:
+            schema_parts.append("<TITLE>Tiêu đề chương đã dịch mượt</TITLE>")
+        schema_parts.append("<TRANSLATION>\nToàn bộ nội dung đã dịch...\n</TRANSLATION>")
+        if include_footnotes:
+            extra_rules.append(
+                "- <FOOTNOTES>: chỉ giải thích ngắn điển cố/thành ngữ/thuật ngữ thực sự cần (tối đa 4 gạch đầu dòng, mỗi mục <20 từ; nếu không cần thì bỏ qua hoặc để trống)."
+            )
+            schema_parts.append("<FOOTNOTES>\nGạch đầu dòng ngắn (tối đa 4 mục, hoặc bỏ trống)\n</FOOTNOTES>")
+        if include_glossary:
+            extra_rules.append(
+                "- <GLOSSARY_JSON>: chỉ ghi tối đa 8 tên/thuật ngữ MỚI quan trọng (giá trị <= 5 từ); nếu không có mục mới thì bỏ qua thẻ này."
+            )
+            schema_parts.append(f"<GLOSSARY_JSON>\n{glossary_example}\n</GLOSSARY_JSON>")
+
+        extra_block = ("\n" + "\n".join(extra_rules)) if extra_rules else ""
+        schema_block = "\n".join(schema_parts)
+        return (
+            f"{role_and_rules}{genre_rule}{notes_rule}{extra_block}\n"
+            f"Trả về đúng cấu trúc sau (không bọc markdown code fence):\n{schema_block}"
+        )
+
+    def build_chunk_prompt(
+        self,
+        *,
+        genre: str,
+        include_footnotes: bool,
+        title: str,
+        source_chunk: str,
+        glossary_text: str,
+        source_lang: str,
+        custom_notes: str = "",
+        previous_tail: str = "",
+        include_title: bool = True,
+        include_glossary: bool = True,
+    ) -> PromptPayload:
+        system_prompt = self.build_system_prompt(
+            genre=genre,
+            include_footnotes=include_footnotes,
+            source_lang=source_lang,
+            include_title=include_title,
+            include_glossary=include_glossary,
+        )
+        parts: list[str] = []
+        if (custom_notes or "").strip():
+            parts.append(f"QUY TẮC BẮT BUỘC:\n{custom_notes.strip()}")
+        if include_glossary and (glossary_text or "").strip():
+            parts.append(f"Bảng thuật ngữ cố định:\n{glossary_text.strip()}")
+        if (previous_tail or "").strip():
+            parts.append(f"Mạch văn liền trước (chỉ nối giọng/xưng hô, KHÔNG dịch lại):\n{previous_tail.strip()[-300:]}")
+        if include_title and (title or "").strip():
+            parts.append(f"Tiêu đề: {title.strip()}")
+
+        source_label = {
+            "zh": "Văn bản tiếng Trung",
+            "en": "Văn bản tiếng Anh",
+        }.get(source_lang, "Văn bản convert")
+        parts.append(f"{source_label}:\n{source_chunk}")
+        return PromptPayload(system_prompt=system_prompt, user_prompt="\n\n".join(parts))
+
+    def parse_chunk_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        include_footnotes: bool,
+    ) -> ParsedChunk:
+        cleaned = strip_think_tags(raw)
+        title = extract_tag(cleaned, "TITLE") or fallback_title
+        translation = extract_tag(cleaned, "TRANSLATION")
+        footnotes = extract_tag(cleaned, "FOOTNOTES") if include_footnotes else ""
+        glossary_raw = extract_tag(cleaned, "GLOSSARY_JSON")
+
+        if not translation:
+            stripped = re.sub(
+                r"<(?:GLOSSARY_JSON|FOOTNOTES|TITLE)>\s*.*?\s*</(?:GLOSSARY_JSON|FOOTNOTES|TITLE)>",
+                "",
+                cleaned,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            stripped = re.sub(
+                r"</?(?:TITLE|TRANSLATION|FOOTNOTES|GLOSSARY_JSON)>",
+                "",
+                stripped,
+                flags=re.IGNORECASE,
+            ).strip()
+            translation = stripped
+
+        glossary_updates: dict[str, dict[str, str]] = {"characters": {}, "terms": {}}
+        if glossary_raw:
+            try:
+                json_candidate = re.sub(
+                    r"^```(?:json)?\s*|\s*```$",
+                    "",
+                    glossary_raw.strip(),
+                    flags=re.IGNORECASE,
+                )
+                parsed = json.loads(json_candidate)
+                if isinstance(parsed, dict):
+                    chars = parsed.get("characters") or {}
+                    terms = parsed.get("terms") or {}
+                    if isinstance(chars, dict):
+                        glossary_updates["characters"] = {
+                            str(k): str(v) for k, v in chars.items() if k and v
+                        }
+                    if isinstance(terms, dict):
+                        glossary_updates["terms"] = {
+                            str(k): str(v) for k, v in terms.items() if k and v
+                        }
+            except Exception:
+                pass
+
+        return ParsedChunk(
+            translated_title=title,
+            translated_text=translation,
+            footnotes_text=footnotes,
+            glossary_updates=glossary_updates,
+        )
+
+    def build_title_prompt(
+        self,
+        *,
+        title: str,
+        author: str,
+        source_lang: str,
+        genre: str,
+        custom_notes: str = "",
+    ) -> PromptPayload:
+        genre_rule = f" Thể loại: {GENRE_LABELS.get(genre, '')}." if (genre and genre != "auto" and genre in GENRE_LABELS) else ""
+        has_author = bool((author or "").strip())
+        lang_guidance = {
+            "zh": "Dịch tên truyện tiếng Trung sang tiếng Việt/Hán Việt chuẩn, không sót chữ Hán" + ("; chuyển tác giả sang âm Hán Việt." if has_author else "."),
+            "en": "Dịch tên truyện tiếng Anh sang tiếng Việt chuẩn xuất bản" + ("; giữ tên tác giả." if has_author else "."),
+        }.get(
+            source_lang,
+            "Chuẩn hóa tên truyện convert sang tiếng Việt đẹp, bỏ tag thừa như [C], [Full]" + ("; giữ/chuẩn hóa tên tác giả." if has_author else "."),
+        )
+
+        tag_schema = "<BOOK_TITLE>Tên đã dịch</BOOK_TITLE>"
+        if has_author:
+            tag_schema += "\n<AUTHOR>Tên tác giả</AUTHOR>"
+
+        system_prompt = (
+            f"Biên tập viên văn học.{genre_rule}\n"
+            f"{lang_guidance}\n"
+            f"Chỉ trả về đúng thẻ sau, không giải thích:\n{tag_schema}"
+        )
+        notes_block = f"Quy tắc:\n{custom_notes.strip()}\n\n" if (custom_notes or "").strip() else ""
+        user_lines = [f"{notes_block}Tên gốc: {title}"]
+        if has_author:
+            user_lines.append(f"Tác giả: {author.strip()}")
+        return PromptPayload(system_prompt=system_prompt, user_prompt="\n".join(user_lines))
+
+    def parse_title_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        fallback_author: str,
+    ) -> tuple[str, str]:
+        cleaned = strip_think_tags(raw)
+        tr_title = extract_tag(cleaned, "BOOK_TITLE") or fallback_title
+        tr_author = extract_tag(cleaned, "AUTHOR") if fallback_author else ""
+        if tr_author in {"(Không có)", "Không có", "-"}:
+            tr_author = fallback_author
+        return tr_title.strip() or fallback_title, (tr_author.strip() or fallback_author)
+
+
+class HunyuanMTProfile(PromptProfile):
+    """Strict Tencent HY-MT1.5 user-only template with native Terminology Intervention."""
+
+    name = "hunyuan_mt"
+    needs_separate_chapter_title_call = True
+    supports_glossary = False
+    supports_footnotes = False
+    supports_genre = False
+
+    def _build_strict_user_prompt(
+        self,
+        *,
+        source_text: str,
+        source_lang: str,
+        custom_notes: str,
+    ) -> str:
+        all_pairs = parse_terminology_pairs(custom_notes)
+        matched_pairs = filter_terminology_for_text(all_pairs, source_text, source_lang)
+
+        if matched_pairs:
+            glossary_lines = "\n".join(f"{src} 翻译成 {dst}" for src, dst in matched_pairs)
+            return (
+                f"参考下面的翻译：\n"
+                f"{glossary_lines}\n"
+                f"将以下文本翻译为越南语，注意只需要输出翻译后的结果，不要额外解释：\n"
+                f"{source_text}"
+            )
+
+        if source_lang == "zh":
+            return (
+                "将以下文本翻译为越南语，注意只需要输出翻译后的结果，不要额外解释：\n"
+                f"{source_text}"
+            )
+
+        return (
+            "Translate the following segment into Vietnamese, without additional explanation.\n"
+            f"{source_text}"
+        )
+
+    def build_chunk_prompt(
+        self,
+        *,
+        genre: str,
+        include_footnotes: bool,
+        title: str,
+        source_chunk: str,
+        glossary_text: str,
+        source_lang: str,
+        custom_notes: str = "",
+        previous_tail: str = "",
+        include_title: bool = True,
+        include_glossary: bool = True,
+    ) -> PromptPayload:
+        # Tencent HY-MT1.5 explicitly expects no system prompt and strict user template
+        user_prompt = self._build_strict_user_prompt(
+            source_text=source_chunk,
+            source_lang=source_lang,
+            custom_notes=custom_notes,
+        )
+        return PromptPayload(system_prompt=None, user_prompt=user_prompt)
+
+    def parse_chunk_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        include_footnotes: bool,
+    ) -> ParsedChunk:
+        cleaned = strip_think_tags(raw)
+        cleaned = re.sub(r"^(?:翻译结果[:：]\s*|Translation[:：]\s*)", "", cleaned, flags=re.IGNORECASE).strip()
+        return ParsedChunk(
+            translated_title=fallback_title,
+            translated_text=cleaned,
+            footnotes_text="",
+            glossary_updates={"characters": {}, "terms": {}},
+        )
+
+    def build_title_prompt(
+        self,
+        *,
+        title: str,
+        author: str,
+        source_lang: str,
+        genre: str,
+        custom_notes: str = "",
+    ) -> PromptPayload:
+        user_prompt = self._build_strict_user_prompt(
+            source_text=title,
+            source_lang=source_lang,
+            custom_notes=custom_notes,
+        )
+        return PromptPayload(system_prompt=None, user_prompt=user_prompt)
+
+    def parse_title_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        fallback_author: str,
+    ) -> tuple[str, str]:
+        cleaned = strip_think_tags(raw)
+        cleaned = re.sub(r"^(?:翻译结果[:：]\s*|Translation[:：]\s*)", "", cleaned, flags=re.IGNORECASE).strip()
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        tr_title = lines[0] if lines else fallback_title
+        return tr_title or fallback_title, fallback_author
+
+
+class CompactLocalLLMProfile(PromptProfile):
+    """Lightweight plain-text prompt for small local Ollama LLMs (e.g., gemma3:4b) without XML/JSON bloat."""
+
+    name = "compact_local_llm"
+    needs_separate_chapter_title_call = True
+    supports_glossary = False
+    supports_footnotes = False
+    supports_genre = True
+
+    def build_chunk_prompt(
+        self,
+        *,
+        genre: str,
+        include_footnotes: bool,
+        title: str,
+        source_chunk: str,
+        glossary_text: str,
+        source_lang: str,
+        custom_notes: str = "",
+        previous_tail: str = "",
+        include_title: bool = True,
+        include_glossary: bool = True,
+    ) -> PromptPayload:
+        base_system = {
+            "zh": (
+                "Dịch giả Trung - Việt. Dịch mượt, giữ đủ ý, không sót chữ Hán, "
+                "âm Hán Việt chuẩn cho tên riêng/thuật ngữ. Chỉ trả về bản dịch tiếng Việt."
+            ),
+            "en": (
+                "Dịch giả Anh - Việt. Dịch tự nhiên, thoát ý, giữ tên riêng phương Tây. "
+                "Chỉ trả về bản dịch tiếng Việt."
+            ),
+        }.get(
+            source_lang,
+            "Biên tập viên convert Trung - Việt. Chuyển thành tiếng Việt mượt, bỏ từ thừa "
+            "(đích, địa, liễu, tại, bả, một cái...), đảo ngữ pháp thuần Việt, giữ đủ ý/tên riêng. Chỉ trả về văn bản đã sửa.",
+        )
+        if genre and genre != "auto" and genre in GENRE_LABELS:
+            system_prompt = f"{base_system} Văn phong: {GENRE_LABELS[genre]}."
+        else:
+            system_prompt = base_system
+
+        parts: list[str] = []
+        filtered_notes = filter_custom_notes_for_text(custom_notes, source_chunk, source_lang)
+        if filtered_notes:
+            parts.append(f"Quy tắc tên riêng:\n{filtered_notes}")
+        if (previous_tail or "").strip():
+            parts.append(f"Mạch văn trước (không dịch lại):\n{previous_tail.strip()[-180:]}")
+        parts.append(source_chunk)
+        return PromptPayload(system_prompt=system_prompt, user_prompt="\n\n".join(parts))
+
+    def parse_chunk_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        include_footnotes: bool,
+    ) -> ParsedChunk:
+        cleaned = strip_think_tags(raw)
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", cleaned).strip()
+        cleaned = re.sub(r"^(?:Bản dịch(?:\s+tiếng Việt)?[:：]\s*|Kết quả[:：]\s*)", "", cleaned, flags=re.IGNORECASE).strip()
+        return ParsedChunk(
+            translated_title=fallback_title,
+            translated_text=cleaned,
+            footnotes_text="",
+            glossary_updates={"characters": {}, "terms": {}},
+        )
+
+    def build_title_prompt(
+        self,
+        *,
+        title: str,
+        author: str,
+        source_lang: str,
+        genre: str,
+        custom_notes: str = "",
+    ) -> PromptPayload:
+        if source_lang == "zh":
+            sys_msg = (
+                "Dịch tên truyện/chương tiếng Trung sang tiếng Việt đẹp và không sót chữ Hán. "
+                "Chỉ trả về DUY NHẤT 1 dòng kết quả, không giải thích, không dấu ngoặc kép."
+            )
+        else:
+            sys_msg = (
+                "Chỉ trả về DUY NHẤT 1 dòng tên truyện/chương đã dịch hoặc chuẩn hóa sang tiếng Việt đẹp, "
+                "không giải thích, không dấu ngoặc kép."
+            )
+        user_msg = f"Quy tắc tên riêng:\n{custom_notes.strip()}\n\n{title}" if (custom_notes or "").strip() else title
+        return PromptPayload(system_prompt=sys_msg, user_prompt=user_msg)
+
+    def parse_title_response(
+        self,
+        raw: str,
+        *,
+        fallback_title: str,
+        fallback_author: str,
+    ) -> tuple[str, str]:
+        cleaned = strip_think_tags(raw)
+        cleaned = re.sub(r"^(?:Bản dịch[:：]\s*|Kết quả[:：]\s*)", "", cleaned, flags=re.IGNORECASE).strip()
+        lines = [ln.strip().strip('"\'“”') for ln in cleaned.splitlines() if ln.strip()]
+        tr_title = lines[0] if lines else fallback_title
+        return tr_title or fallback_title, fallback_author
+
+
+PROMPT_PROFILES: dict[str, PromptProfile] = {
+    LiteraryLLMProfile.name: LiteraryLLMProfile(),
+    CompactLocalLLMProfile.name: CompactLocalLLMProfile(),
+    HunyuanMTProfile.name: HunyuanMTProfile(),
+}
+
+
+def register_prompt_profile(profile: PromptProfile) -> None:
+    """Register a custom PromptProfile by name so new model families scale without changing transport code."""
+    PROMPT_PROFILES[profile.name] = profile
+
+
+def get_prompt_profile(name: str = "literary_llm") -> PromptProfile:
+    """Look up a PromptProfile by name, defaulting to 'literary_llm'."""
+    return PROMPT_PROFILES.get(name) or PROMPT_PROFILES["literary_llm"]
