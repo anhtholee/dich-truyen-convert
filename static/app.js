@@ -12,15 +12,21 @@
     fileNameMeta: document.getElementById("fileNameMeta"),
     fileStats: document.getElementById("fileStats"),
     splitInfo: document.getElementById("splitInfo"),
+    modelPresetSelect: document.getElementById("modelPresetSelect"),
+    fileModelHint: document.getElementById("fileModelHint"),
+    fileCompatWarning: document.getElementById("fileCompatWarning"),
     sourceLangSelect: document.getElementById("sourceLangSelect"),
+    fileGenreField: document.getElementById("fileGenreField"),
     genreSelect: document.getElementById("genreSelect"),
     rangeModeSelect: document.getElementById("rangeModeSelect"),
     unitCountField: document.getElementById("unitCountField"),
     unitCountLabel: document.getElementById("unitCountLabel"),
     unitCountInput: document.getElementById("unitCountInput"),
+    fileFootnotesLabel: document.getElementById("fileFootnotesLabel"),
     footnotesCheckbox: document.getElementById("footnotesCheckbox"),
     fileNotesDetails: document.getElementById("fileNotesDetails"),
     fileCustomNotesInput: document.getElementById("fileCustomNotesInput"),
+    fileNotesFormatWarning: document.getElementById("fileNotesFormatWarning"),
     startBtn: document.getElementById("startBtn"),
     progressCard: document.getElementById("progressCard"),
     statusBadge: document.getElementById("statusBadge"),
@@ -45,11 +51,17 @@
     historyCard: document.getElementById("historyCard"),
     historyList: document.getElementById("historyList"),
     clearHistoryBtn: document.getElementById("clearHistoryBtn"),
+    textModelPresetSelect: document.getElementById("textModelPresetSelect"),
+    textModelHint: document.getElementById("textModelHint"),
+    textCompatWarning: document.getElementById("textCompatWarning"),
     textSourceLangSelect: document.getElementById("textSourceLangSelect"),
+    textGenreField: document.getElementById("textGenreField"),
     textGenreSelect: document.getElementById("textGenreSelect"),
+    textFootnotesLabel: document.getElementById("textFootnotesLabel"),
     textFootnotesCheckbox: document.getElementById("textFootnotesCheckbox"),
     textNotesDetails: document.getElementById("textNotesDetails"),
     textCustomNotesInput: document.getElementById("textCustomNotesInput"),
+    textNotesFormatWarning: document.getElementById("textNotesFormatWarning"),
     textClearBtn: document.getElementById("textClearBtn"),
     textSourceInput: document.getElementById("textSourceInput"),
     textErrorBox: document.getElementById("textErrorBox"),
@@ -59,12 +71,14 @@
     textCopyBtn: document.getElementById("textCopyBtn"),
     textDownloadBtn: document.getElementById("textDownloadBtn"),
     textOutputMeta: document.getElementById("textOutputMeta"),
+    textElapsedTime: document.getElementById("textElapsedTime"),
     textOutputContent: document.getElementById("textOutputContent"),
     textFootnotesWrap: document.getElementById("textFootnotesWrap"),
     textFootnotesContent: document.getElementById("textFootnotesContent"),
   };
 
   let defaults = {
+    models: [],
     source_languages: [],
     genres: [],
     text_max_words: 5000,
@@ -74,12 +88,21 @@
   const TEXT_STATE_STORAGE_KEY = "dich_truyen_text_state";
   const CJK_CHAR_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/g;
   const CJK_TEST_RE = /[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]/;
+  const VI_DIACRITIC_RE = /[ăâđêôơưĂÂĐÊÔƠƯàáạảãầấậẩẫằắặẳẵèéẹẻẽềếệểễìíịỉĩòóọỏõồốộổỗờớợởỡùúụủũừứựửữỳýỵỷỹÀÁẠẢÃẦẤẬẨẪẰẮẶẲẴÈÉẸẺẼỀẾỆỂỄÌÍỊỈĨÒÓỌỎÕỒỐỘỔỖỜỚỢỞỠÙÚỤỦŨỪỨỰỬỮỲÝỴỶỸ]/g;
+  const LATIN_ASCII_RE = /[A-Za-z]/g;
+  const HUNYUAN_PAIR_LINE_RE = /^\s*[-*•]?\s*[^=＝:：]{1,40}\s*(?:=|＝|->|→|=>|:|：)\s*.+$/;
+  const DEFAULT_NOTES_PLACEHOLDER =
+    "Ví dụ:\n林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)\nArthur = Arthur\nHoặc ghi quy tắc riêng (VD: Giữ nguyên tên riêng phương Tây, gọi sư phụ là Sư tôn)...";
+  const HUNYUAN_NOTES_PLACEHOLDER =
+    'Hunyuan MT 1.5 BẮT BUỘC định dạng "Từ gốc = Tên Việt" (mỗi dòng 1 cặp):\n隗辛 = Ngỗi Tân\n林风 = Lâm Phong\n(Không hỗ trợ câu hướng dẫn tự do như "nhân vật chính là...")';
   let textTranslateAbortController = null;
+  let textElapsedTimer = null;
   let textTranslationState = {
     translatedText: "",
     footnotesText: "",
     detectedSourceLang: "",
     chunksUsed: 0,
+    elapsedSeconds: null,
   };
   let activeJobId = null;
   let activeTotalUnits = 0;
@@ -147,9 +170,12 @@
     els.unitCountLabel.textContent = activeHasChapters ? "Số chương đầu muốn dịch" : "Số đoạn (chunk) đầu muốn dịch";
   }
 
-  function formatDuration(seconds) {
-    if (seconds < 60) return `${Math.round(seconds)}s`;
-    const m = Math.floor(seconds / 60), s = Math.round(seconds % 60);
+  function formatDuration(seconds, showDecimal = false) {
+    const clamped = Math.max(0, Number(seconds) || 0);
+    if (clamped < 60) {
+      return showDecimal && clamped < 10 ? `${clamped.toFixed(1)}s` : `${Math.round(clamped)}s`;
+    }
+    const m = Math.floor(clamped / 60), s = Math.round(clamped % 60);
     if (m < 60) return `${m}m ${s}s`;
     const h = Math.floor(m / 60);
     return `${h}h ${m % 60}m ${s}s`;
@@ -161,24 +187,53 @@
     const el = document.getElementById("elapsedTime");
     function tick() {
       const secs = (Date.now() - start.getTime()) / 1000;
-      if (el) el.textContent = `Đã qua: ${formatDuration(secs)}`;
+      if (el) el.textContent = `Thời gian dịch: ${formatDuration(secs)}`;
     }
     tick();
     elapsedTimer = setInterval(tick, 1000);
   }
 
-  function stopElapsedTimer(startedAtIso, finishedAtIso) {
+  function stopElapsedTimer(startedAtIso, finishedAtIso, updatedAtIso) {
     if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
     const el = document.getElementById("elapsedTime");
     if (!el) return;
-    if (startedAtIso && finishedAtIso) {
-      const secs = (new Date(finishedAtIso) - new Date(startedAtIso)) / 1000;
+    const endIso = finishedAtIso || updatedAtIso;
+    if (startedAtIso && endIso) {
+      const secs = (new Date(endIso) - new Date(startedAtIso)) / 1000;
       el.textContent = `Thời gian dịch: ${formatDuration(secs)}`;
     } else if (startedAtIso) {
       const secs = (Date.now() - new Date(startedAtIso).getTime()) / 1000;
-      el.textContent = `Đã qua: ${formatDuration(secs)}`;
+      el.textContent = `Thời gian dịch: ${formatDuration(secs)}`;
     } else {
       el.textContent = "";
+    }
+  }
+
+  function startTextElapsedTimer() {
+    if (textElapsedTimer) clearInterval(textElapsedTimer);
+    const startMs = Date.now();
+    function tick() {
+      if (els.textElapsedTime) {
+        const secs = (Date.now() - startMs) / 1000;
+        els.textElapsedTime.textContent = `Thời gian dịch: ${formatDuration(secs)}`;
+      }
+    }
+    tick();
+    textElapsedTimer = setInterval(tick, 1000);
+    return startMs;
+  }
+
+  function stopTextElapsedTimer(finalSeconds = null) {
+    if (textElapsedTimer) {
+      clearInterval(textElapsedTimer);
+      textElapsedTimer = null;
+    }
+    if (!els.textElapsedTime) return;
+    if (finalSeconds !== null && !Number.isNaN(Number(finalSeconds))) {
+      const secs = Math.max(0, Number(finalSeconds));
+      els.textElapsedTime.textContent = `Thời gian dịch: ${formatDuration(secs, secs < 10)}`;
+    } else {
+      els.textElapsedTime.textContent = "";
     }
   }
 
@@ -263,6 +318,9 @@
     activeJobId = job.id;
     activeTotalUnits = job.total_units;
     activeHasChapters = job.has_chapters;
+    if (els.bookTitle && job.title) {
+      els.bookTitle.textContent = job.title + (job.author ? ` — ${job.author}` : "");
+    }
 
     els.progressCard.classList.remove("hidden");
     const target = Math.max(1, job.target_units);
@@ -287,7 +345,7 @@
     if (running) {
       startElapsedTimer(job.started_at || null);
     } else {
-      stopElapsedTimer(job.started_at || null, job.finished_at || null);
+      stopElapsedTimer(job.started_at || null, job.finished_at || null, job.updated_at || null);
     }
 
     els.statusBadge.textContent = orphanedRunning
@@ -412,6 +470,7 @@
     els.statusBadge.className = "badge running";
     els.statusMessage.textContent = "Đang gửi yêu cầu dịch tới máy chủ...";
     appendActivity("Bắt đầu / tiếp tục phiên dịch...");
+    startElapsedTimer(null);
 
     els.startBtn.disabled = true;
     els.refreshPreviewBtn.disabled = true;
@@ -426,6 +485,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          model_preset: els.modelPresetSelect ? els.modelPresetSelect.value : "default",
           source_lang: els.sourceLangSelect ? els.sourceLangSelect.value : "auto",
           genre: els.genreSelect.value,
           include_footnotes: els.footnotesCheckbox.checked,
@@ -483,6 +543,9 @@
           const r = await fetch(`/api/jobs/${j.id}`);
           if (r.ok) {
             const d = await r.json();
+            if (els.modelPresetSelect && d.job.model_preset) {
+              els.modelPresetSelect.value = d.job.model_preset;
+            }
             if (els.sourceLangSelect && d.job.source_lang) {
               els.sourceLangSelect.value = d.job.source_lang;
             }
@@ -499,8 +562,8 @@
               approxTokenCount: d.job.approx_token_count,
               isInspect: false,
             });
-            els.startBtn.disabled = false;
             renderJobState(d);
+            syncFileModelCapabilities();
             if (d.is_running) startPolling();
           }
         };
@@ -553,6 +616,149 @@
       } finally {
         els.clearHistoryBtn.disabled = false;
       }
+    });
+  }
+
+  function detectSourceLangClient(text) {
+    const sample = (text || "").slice(0, 25000);
+    const cjkMatches = sample.match(CJK_CHAR_RE);
+    const viMatches = sample.match(VI_DIACRITIC_RE);
+    const latinMatches = sample.match(LATIN_ASCII_RE);
+    const cjk = cjkMatches ? cjkMatches.length : 0;
+    const vi = viMatches ? viMatches.length : 0;
+    const latin = latinMatches ? latinMatches.length : 0;
+    const total = cjk + vi + latin;
+    if (total === 0) return "vi_convert";
+    const cjkRatio = cjk / total;
+    if ((cjk >= 2 && cjkRatio >= 0.3) || (cjk >= 20 && cjkRatio >= 0.15)) return "zh";
+    if (vi >= 1 && vi / Math.max(1, latin + vi) >= 0.04) return "vi_convert";
+    if (latin >= 3) return "en";
+    if (cjk > 0) return "zh";
+    return "vi_convert";
+  }
+
+  function syncNotesFormatHint(preset, textareaEl, warnEl) {
+    if (!textareaEl) return;
+    const isHunyuan = preset && preset.prompt_profile === "hunyuan_mt";
+    textareaEl.placeholder = isHunyuan ? HUNYUAN_NOTES_PLACEHOLDER : DEFAULT_NOTES_PLACEHOLDER;
+    if (!warnEl) return;
+    if (!isHunyuan) {
+      warnEl.textContent = "";
+      warnEl.classList.add("hidden");
+      return;
+    }
+    const rawLines = (textareaEl.value || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const hasInvalidLine = rawLines.some((line) => !HUNYUAN_PAIR_LINE_RE.test(line));
+    if (hasInvalidLine) {
+      warnEl.textContent =
+        'Hunyuan MT 1.5 chỉ khóa được tên theo cặp "Từ gốc = Tên Việt" (VD: 隗辛 = Ngỗi Tân). ' +
+        'Các dòng mô tả tự do như "nhân vật chính là..." sẽ bị bỏ qua — hãy đổi sang định dạng cặp hoặc chọn Gemini / Gemma 3 4B.';
+      warnEl.classList.remove("hidden");
+    } else {
+      warnEl.textContent = "";
+      warnEl.classList.add("hidden");
+    }
+  }
+
+  function getModelPresetMeta(id) {
+    const models = defaults.models || [];
+    return models.find((m) => m.id === id) || models[0] || {
+      id: "default",
+      supported_source_langs: ["auto", "vi_convert", "zh", "en"],
+      supports_genre: true,
+      supports_footnotes: true,
+      hint: "",
+    };
+  }
+
+  function syncModelCapabilities({
+    modelSelect,
+    langSelect,
+    genreField,
+    genreSelect,
+    footnotesLabel,
+    footnotesCheckbox,
+    hintEl,
+    warnEl,
+    notesTextarea,
+    notesWarnEl,
+    autoTextSample = "",
+  }) {
+    const preset = getModelPresetMeta(modelSelect ? modelSelect.value : "default");
+    const supportsGenre = preset.supports_genre !== false;
+    const supportsFootnotes = preset.supports_footnotes !== false;
+    const supportedLangs = preset.supported_source_langs || ["auto", "vi_convert", "zh", "en"];
+
+    if (genreSelect) genreSelect.disabled = !supportsGenre;
+    if (genreField) genreField.classList.toggle("disabled-control", !supportsGenre);
+    if (footnotesCheckbox) footnotesCheckbox.disabled = !supportsFootnotes;
+    if (footnotesLabel) footnotesLabel.classList.toggle("disabled-control", !supportsFootnotes);
+    syncNotesFormatHint(preset, notesTextarea, notesWarnEl);
+
+    if (hintEl) {
+      if (preset.hint) {
+        hintEl.textContent = preset.hint;
+        hintEl.classList.remove("hidden");
+      } else {
+        hintEl.textContent = "";
+        hintEl.classList.add("hidden");
+      }
+    }
+
+    const selectedLang = langSelect ? langSelect.value : "auto";
+    let effectiveLang = selectedLang;
+    if (selectedLang === "auto" && autoTextSample && autoTextSample.trim()) {
+      effectiveLang = detectSourceLangClient(autoTextSample);
+    }
+    const compatible = supportedLangs.includes(effectiveLang);
+    if (warnEl) {
+      if (!compatible) {
+        warnEl.textContent =
+          `Mô hình ${preset.label || preset.id} chỉ hỗ trợ Tiếng Trung gốc và Tiếng Anh, không hỗ trợ dịch Convert Hán Việt. ` +
+          `Nếu văn bản gốc thực chất là tiếng Trung/Anh, hãy chọn trực tiếp ở mục Ngôn ngữ gốc; ngược lại hãy chọn Gemini hoặc Gemma 3 4B.`;
+        warnEl.classList.remove("hidden");
+      } else {
+        warnEl.textContent = "";
+        warnEl.classList.add("hidden");
+      }
+    }
+    return { preset, compatible };
+  }
+
+  function syncFileModelCapabilities() {
+    const { compatible } = syncModelCapabilities({
+      modelSelect: els.modelPresetSelect,
+      langSelect: els.sourceLangSelect,
+      genreField: els.fileGenreField,
+      genreSelect: els.genreSelect,
+      footnotesLabel: els.fileFootnotesLabel,
+      footnotesCheckbox: els.footnotesCheckbox,
+      hintEl: els.fileModelHint,
+      warnEl: els.fileCompatWarning,
+      notesTextarea: els.fileCustomNotesInput,
+      notesWarnEl: els.fileNotesFormatWarning,
+    });
+    if (els.startBtn) {
+      els.startBtn.disabled = !activeJobId || !compatible;
+    }
+    if (els.resumeBtn) els.resumeBtn.disabled = !compatible;
+    if (els.translateAllBtn) els.translateAllBtn.disabled = !compatible;
+    return compatible;
+  }
+
+  function syncTextModelCapabilities() {
+    return syncModelCapabilities({
+      modelSelect: els.textModelPresetSelect,
+      langSelect: els.textSourceLangSelect,
+      genreField: els.textGenreField,
+      genreSelect: els.textGenreSelect,
+      footnotesLabel: els.textFootnotesLabel,
+      footnotesCheckbox: els.textFootnotesCheckbox,
+      hintEl: els.textModelHint,
+      warnEl: els.textCompatWarning,
+      notesTextarea: els.textCustomNotesInput,
+      notesWarnEl: els.textNotesFormatWarning,
+      autoTextSample: els.textSourceInput ? els.textSourceInput.value : "",
     });
   }
 
@@ -650,6 +856,7 @@
   function saveTextStateToStorage() {
     try {
       const payload = {
+        modelPreset: els.textModelPresetSelect ? els.textModelPresetSelect.value : "default",
         text: els.textSourceInput ? els.textSourceInput.value : "",
         sourceLang: els.textSourceLangSelect ? els.textSourceLangSelect.value : "auto",
         genre: els.textGenreSelect ? els.textGenreSelect.value : "auto",
@@ -659,6 +866,7 @@
         footnotesText: textTranslationState.footnotesText || "",
         detectedSourceLang: textTranslationState.detectedSourceLang || "",
         chunksUsed: textTranslationState.chunksUsed || 0,
+        elapsedSeconds: textTranslationState.elapsedSeconds,
       };
       localStorage.setItem(TEXT_STATE_STORAGE_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -703,6 +911,15 @@
       }
     }
 
+    if (els.textElapsedTime && !textTranslateAbortController) {
+      if (hasOutput && textTranslationState.elapsedSeconds != null) {
+        const secs = Math.max(0, Number(textTranslationState.elapsedSeconds));
+        els.textElapsedTime.textContent = `Thời gian dịch: ${formatDuration(secs, secs < 10)}`;
+      } else {
+        els.textElapsedTime.textContent = "";
+      }
+    }
+
     if (els.textCopyBtn) els.textCopyBtn.disabled = !hasOutput;
     if (els.textDownloadBtn) els.textDownloadBtn.disabled = !hasOutput;
   }
@@ -732,8 +949,9 @@
       els.textErrorBox.dataset.limitError = overLimit ? "1" : "0";
     }
 
+    const { compatible } = syncTextModelCapabilities();
     if (els.textTranslateBtn && !textTranslateAbortController) {
-      els.textTranslateBtn.disabled = wordCount === 0 || overLimit;
+      els.textTranslateBtn.disabled = wordCount === 0 || overLimit || !compatible;
     }
   }
 
@@ -743,6 +961,9 @@
       if (!raw) return;
       const saved = JSON.parse(raw);
       if (!saved || typeof saved !== "object") return;
+      if (els.textModelPresetSelect && saved.modelPreset) {
+        els.textModelPresetSelect.value = saved.modelPreset;
+      }
       if (els.textSourceInput && typeof saved.text === "string") {
         els.textSourceInput.value = saved.text;
       }
@@ -763,6 +984,7 @@
         footnotesText: saved.footnotesText || "",
         detectedSourceLang: saved.detectedSourceLang || "",
         chunksUsed: Number(saved.chunksUsed || 0),
+        elapsedSeconds: typeof saved.elapsedSeconds === "number" ? saved.elapsedSeconds : null,
       };
     } catch (_) {}
   }
@@ -771,12 +993,15 @@
     const res = await fetch("/api/defaults");
     if (res.ok) {
       defaults = await res.json();
+      populateSelectOptions(els.modelPresetSelect, defaults.models);
       populateSelectOptions(els.sourceLangSelect, defaults.source_languages);
       populateSelectOptions(els.genreSelect, defaults.genres);
+      populateSelectOptions(els.textModelPresetSelect, defaults.models);
       populateSelectOptions(els.textSourceLangSelect, defaults.source_languages);
       populateSelectOptions(els.textGenreSelect, defaults.genres);
     }
     restoreTextStateFromStorage();
+    syncFileModelCapabilities();
     updateTextInputMetrics();
     renderTextOutput();
     updateRangeUI();
@@ -836,6 +1061,9 @@
       } else {
         els.inspectStatus.textContent = "Đã phân tích xong.";
       }
+      if (els.modelPresetSelect && data.model_preset) {
+        els.modelPresetSelect.value = data.model_preset;
+      }
       if (els.sourceLangSelect && data.source_lang) {
         els.sourceLangSelect.value = data.source_lang;
       }
@@ -857,7 +1085,6 @@
         els.unitCountInput.value = String(data.total_units);
       }
       updateRangeUI();
-      els.startBtn.disabled = false;
       if (data.resumed) {
         // Show current progress card & output immediately from history
         const r = await fetch(`/api/jobs/${data.job_id}`);
@@ -870,6 +1097,7 @@
         els.progressCard.classList.add("hidden");
         els.outputCard.classList.add("hidden");
       }
+      syncFileModelCapabilities();
       loadHistory();
     } catch (err) {
       els.inspectStatus.textContent = "";
@@ -950,8 +1178,23 @@
       saveTextStateToStorage();
     });
   }
+  if (els.modelPresetSelect) {
+    els.modelPresetSelect.addEventListener("change", syncFileModelCapabilities);
+  }
+  if (els.sourceLangSelect) {
+    els.sourceLangSelect.addEventListener("change", syncFileModelCapabilities);
+  }
+  if (els.textModelPresetSelect) {
+    els.textModelPresetSelect.addEventListener("change", () => {
+      updateTextInputMetrics();
+      saveTextStateToStorage();
+    });
+  }
   if (els.textSourceLangSelect) {
-    els.textSourceLangSelect.addEventListener("change", saveTextStateToStorage);
+    els.textSourceLangSelect.addEventListener("change", () => {
+      updateTextInputMetrics();
+      saveTextStateToStorage();
+    });
   }
   if (els.textGenreSelect) {
     els.textGenreSelect.addEventListener("change", saveTextStateToStorage);
@@ -962,8 +1205,14 @@
       saveTextStateToStorage();
     });
   }
+  if (els.fileCustomNotesInput) {
+    els.fileCustomNotesInput.addEventListener("input", syncFileModelCapabilities);
+  }
   if (els.textCustomNotesInput) {
-    els.textCustomNotesInput.addEventListener("input", saveTextStateToStorage);
+    els.textCustomNotesInput.addEventListener("input", () => {
+      syncTextModelCapabilities();
+      saveTextStateToStorage();
+    });
   }
 
   if (els.textClearBtn) {
@@ -977,7 +1226,9 @@
         footnotesText: "",
         detectedSourceLang: "",
         chunksUsed: 0,
+        elapsedSeconds: null,
       };
+      stopTextElapsedTimer(null);
       showTextError("");
       updateTextInputMetrics();
       renderTextOutput();
@@ -1008,37 +1259,183 @@
       els.textTranslateBtn.textContent = "Đang dịch...";
       if (els.textCancelBtn) els.textCancelBtn.classList.remove("hidden");
       if (els.textOutputMeta) els.textOutputMeta.textContent = "Đang gửi tới AI và xử lý bản dịch...";
+      const textStartMs = startTextElapsedTimer();
+
+      const completedParts = [];
+      let liveChunkText = "";
+      let totalChunks = 1;
+      let detectedLang = "";
+      let streamFinished = false;
+      let streamErrorMsg = "";
+      let finalElapsedFromStream = null;
+
+      function updateLiveOutputDisplay() {
+        const segments = completedParts.slice();
+        if (liveChunkText) segments.push(liveChunkText);
+        const combined = segments.join("\n\n");
+        if (els.textOutputContent) {
+          if (combined.trim()) {
+            els.textOutputContent.textContent = combined;
+            els.textOutputContent.classList.remove("is-empty");
+          } else {
+            els.textOutputContent.textContent = "Bản dịch sẽ hiển thị tại đây...";
+            els.textOutputContent.classList.add("is-empty");
+          }
+        }
+        const hasAny = Boolean(combined.trim());
+        textTranslationState.translatedText = combined;
+        if (els.textCopyBtn) els.textCopyBtn.disabled = !hasAny;
+        if (els.textDownloadBtn) els.textDownloadBtn.disabled = !hasAny;
+      }
+
+      function handleStreamEvent(ev) {
+        if (!ev || typeof ev !== "object") return;
+        if (ev.type === "start") {
+          completedParts.length = 0;
+          liveChunkText = "";
+          totalChunks = Number(ev.total_chunks || 1);
+          detectedLang = ev.detected_source_lang || "";
+          textTranslationState = {
+            translatedText: "",
+            footnotesText: "",
+            detectedSourceLang: detectedLang,
+            chunksUsed: totalChunks,
+            elapsedSeconds: null,
+          };
+          if (els.textFootnotesContent) els.textFootnotesContent.textContent = "";
+          if (els.textFootnotesWrap) els.textFootnotesWrap.classList.add("hidden");
+          updateLiveOutputDisplay();
+          if (els.textOutputMeta) {
+            const langLabel = SOURCE_LANG_LABELS[detectedLang] || detectedLang || "";
+            const parts = [];
+            if (langLabel) parts.push(`Ngôn ngữ: ${langLabel}`);
+            parts.push(totalChunks > 1 ? `Chia ${totalChunks} phần • Đang xử lý...` : "Đang dịch...");
+            els.textOutputMeta.textContent = parts.join(" • ");
+          }
+        } else if (ev.type === "chunk_start" || ev.type === "chunk_reset") {
+          liveChunkText = "";
+          updateLiveOutputDisplay();
+          if (els.textOutputMeta) {
+            const langLabel = SOURCE_LANG_LABELS[detectedLang] || detectedLang || "";
+            const idx = Number(ev.chunk_index || 1);
+            const tot = Number(ev.total_chunks || totalChunks || 1);
+            const prefix = langLabel ? `Ngôn ngữ: ${langLabel} • ` : "";
+            els.textOutputMeta.textContent = tot > 1 ? `${prefix}Đang dịch phần ${idx}/${tot}...` : `${prefix}Đang dịch...`;
+          }
+        } else if (ev.type === "delta") {
+          liveChunkText += ev.text || "";
+          updateLiveOutputDisplay();
+        } else if (ev.type === "chunk_done") {
+          if (ev.chunk_text) {
+            completedParts.push(ev.chunk_text);
+          }
+          liveChunkText = "";
+          if (typeof ev.footnotes_text === "string") {
+            textTranslationState.footnotesText = ev.footnotes_text;
+          }
+          updateLiveOutputDisplay();
+          if (els.textOutputMeta) {
+            const langLabel = SOURCE_LANG_LABELS[detectedLang] || detectedLang || "";
+            const idx = Number(ev.chunk_index || 1);
+            const tot = Number(ev.total_chunks || totalChunks || 1);
+            const prefix = langLabel ? `Ngôn ngữ: ${langLabel} • ` : "";
+            els.textOutputMeta.textContent = tot > 1 ? `${prefix}Đã xong phần ${idx}/${tot}...` : `${prefix}Đang hoàn tất...`;
+          }
+        } else if (ev.type === "done") {
+          streamFinished = true;
+          const clientElapsedSecs = (Date.now() - textStartMs) / 1000;
+          finalElapsedFromStream =
+            typeof ev.elapsed_seconds === "number" ? ev.elapsed_seconds : clientElapsedSecs;
+          textTranslationState = {
+            translatedText: ev.translated_text || "",
+            footnotesText: ev.footnotes_text || "",
+            detectedSourceLang: ev.detected_source_lang || detectedLang,
+            chunksUsed: Number(ev.chunks_used || totalChunks || 1),
+            elapsedSeconds: finalElapsedFromStream,
+          };
+        } else if (ev.type === "error") {
+          streamErrorMsg = ev.detail || "Không thể dịch văn bản.";
+          finalElapsedFromStream = typeof ev.elapsed_seconds === "number" ? ev.elapsed_seconds : null;
+        }
+      }
 
       try {
-        const res = await fetch("/api/translate-text", {
+        const res = await fetch("/api/translate-text/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: textTranslateAbortController.signal,
           body: JSON.stringify({
             text,
+            model_preset: els.textModelPresetSelect ? els.textModelPresetSelect.value : "default",
             source_lang: els.textSourceLangSelect ? els.textSourceLangSelect.value : "auto",
             genre: els.textGenreSelect ? els.textGenreSelect.value : "auto",
             include_footnotes: els.textFootnotesCheckbox ? els.textFootnotesCheckbox.checked : true,
             custom_notes: els.textCustomNotesInput ? els.textCustomNotesInput.value : "",
           }),
         });
-        const data = await res.json().catch(() => ({}));
+
         if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          const clientElapsedSecs = (Date.now() - textStartMs) / 1000;
+          stopTextElapsedTimer(clientElapsedSecs);
           showTextError(data.detail || "Không thể dịch văn bản.");
           if (els.textOutputMeta) els.textOutputMeta.textContent = "";
           return;
         }
-        textTranslationState = {
-          translatedText: data.translated_text || "",
-          footnotesText: data.footnotes_text || "",
-          detectedSourceLang: data.detected_source_lang || "",
-          chunksUsed: Number(data.chunks_used || 1),
-        };
-        renderTextOutput();
-        saveTextStateToStorage();
+
+        if (!res.body || !res.body.getReader) {
+          const fallbackText = await res.text();
+          fallbackText.split("\n").forEach((line) => {
+            const trimmed = line.trim();
+            if (trimmed) handleStreamEvent(JSON.parse(trimmed));
+          });
+        } else {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              handleStreamEvent(JSON.parse(trimmed));
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            handleStreamEvent(JSON.parse(buffer.trim()));
+          }
+        }
+
+        const clientElapsedSecs = (Date.now() - textStartMs) / 1000;
+        const resolvedElapsed = finalElapsedFromStream !== null ? finalElapsedFromStream : clientElapsedSecs;
+
+        if (streamErrorMsg) {
+          stopTextElapsedTimer(resolvedElapsed);
+          showTextError(streamErrorMsg);
+          if (els.textOutputMeta) els.textOutputMeta.textContent = "";
+          return;
+        }
+
+        if (streamFinished) {
+          textTranslateAbortController = null;
+          stopTextElapsedTimer(resolvedElapsed);
+          renderTextOutput();
+          saveTextStateToStorage();
+        } else {
+          stopTextElapsedTimer(resolvedElapsed);
+        }
       } catch (err) {
+        const clientElapsedSecs = (Date.now() - textStartMs) / 1000;
+        textTranslateAbortController = null;
+        stopTextElapsedTimer(clientElapsedSecs);
         if (err && err.name === "AbortError") {
           if (els.textOutputMeta) els.textOutputMeta.textContent = "Đã hủy yêu cầu dịch.";
+          saveTextStateToStorage();
         } else {
           showTextError("Lỗi kết nối server: " + (err ? err.message : String(err)));
           if (els.textOutputMeta) els.textOutputMeta.textContent = "";

@@ -4,43 +4,66 @@
 
 ### English
 
-**Dịch Truyện convert** is a local web application (FastAPI + SQLite + Gemini / OpenAI-compatible AI) that translates rough Chinese/Hán Việt *convert* novels into natural, literary Vietnamese while keeping character names, pronouns, and terminology consistent across chapters.
+**Dịch Truyện convert** is a local web application (FastAPI + SQLite + Gemini / local Ollama / OpenAI-compatible AI) that translates Hán Việt *convert*, raw Chinese (`zh`), and English (`en`) novels and text snippets into natural, literary Vietnamese while keeping character names, pronouns, and terminology consistent across chapters.
 
 **Key features:**
-- **Multiple input formats:** Supports `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, and `.txt`.
-- **Smart 3-tier chapter splitting:** Splits by original Table of Contents (`toc`) first, falls back to chapter-heading regex (`regex`), or splits into manageable text chunks (`chunk`).
-- **Flexible AI providers:** Works with **Google Gemini** (`google-genai`) and any **OpenAI-compatible** endpoint (custom `Base URL`, e.g., OpenAI, OpenRouter, Ollama, LM Studio).
-- **Consistent glossary & context continuity:** Automatically extracts and persists character/term glossaries and feeds the trailing context of the previous chunk to maintain tone and pronouns. Optional end-of-chapter footnotes explain idioms and cultivation/historical terms.
-- **Persistent SQLite storage & checksum resume:** Every completed chapter is saved immediately to `data/jobs.db`. Re-uploading the same file matches its SHA-256 checksum and resumes from the next untranslated chapter (`n + 1`). Includes pause/resume, live elapsed timer, activity log, and per-book progress reset.
-- **Multi-format export & PDF preview:** Export translated chapters anytime (including partial runs) to **PDF** (with clickable TOC bookmarks), **EPUB**, **HTML**, **DOCX**, **PRC**, or **TXT**.
+- **Two translation modes:**
+  - **Dịch File Truyện:** Full book/file translation supporting `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, and `.txt` with SQLite progress persistence, partial trial runs (`N` chapters), pause/resume, and export to **PDF** (with clickable TOC bookmarks), **EPUB**, **HTML**, **DOCX**, **PRC**, or **TXT**.
+  - **Dịch Văn Bản:** Side-by-side quick text translator (default limit `5,000` words/CJK chars) with live token streaming for local Ollama models, instant cancellation (`Hủy`), `localStorage` draft persistence, copy (including footnotes), and `.txt` download.
+- **Model dropdown selector (Backend-configured):** Switch in the UI between **Gemini** (default frontier model), **Gemma 3 4B**, **Hunyuan MT 1.5 1.8B**, and **Hunyuan MT 1.5 7B** running locally via Ollama—no API keys or internal URLs exposed in the frontend.
+- **Multi-language auto-detection + manual override:** Automatically detects Hán Việt *convert* (`vi_convert`), raw Chinese (`zh`), or English (`en`), with compatibility checks (for example, guarding `vi_convert` when a Chinese/English-only model like Hunyuan MT 1.5 is selected).
+- **Character Names & Mandatory Notes + Book Title Translation:** Collapsible **Tên nhân vật & Ghi chú bắt buộc** box on both tabs locks names/pronouns and feeds Hunyuan MT 1.5's native Terminology Intervention (`Source = Target`). Novel titles, authors, and chapter headings are also translated automatically.
+- **Live & final elapsed timer (`Thời gian dịch`):** Tracks translation duration live during execution and records final elapsed time in both tabs.
+- **Smart 3-tier chapter splitting & resilient checkpointing:** Splits by original TOC (`toc`), chapter regex (`regex`), or newline/sentence-aware length chunks (`chunk`), saving sub-chunk progress and SHA-256 checksums in `data/jobs.db` for seamless resume.
 
 ---
 
 ### Tiếng Việt
 
-**Dịch Truyện convert** là ứng dụng web chạy cục bộ (FastAPI + SQLite + Gemini / OpenAI-compatible AI) giúp chuyển bản truyện convert thô sang tiếng Việt mượt mà, tự nhiên, đồng thời giữ nhất quán tên nhân vật, xưng hô và thuật ngữ xuyên suốt toàn bộ truyện.
+**Dịch Truyện convert** là ứng dụng web chạy cục bộ (FastAPI + SQLite + Gemini / Ollama local / OpenAI-compatible AI) hỗ trợ dịch mượt truyện **Convert Hán Việt**, **Tiếng Trung gốc (`zh`)** và **Tiếng Anh (`en`)** sang tiếng Việt tự nhiên, đồng thời khóa nhất quán tên nhân vật, xưng hô và thuật ngữ xuyên suốt bộ truyện.
 
 **Tính năng chính:**
-- **Hỗ trợ nhiều định dạng đầu vào:** `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, `.txt`.
-- **Tách chương thông minh 3 tầng:** Ưu tiên tách theo mục lục gốc (`toc`), tiếp đến nhận diện tiêu đề chương bằng biểu thức chính quy (`regex`), hoặc chia theo độ dài đoạn (`chunk`).
-- **Hỗ trợ nhiều nhà cung cấp AI:** Dùng trực tiếp **Google Gemini** (`google-genai`) hoặc bất kỳ API chuẩn **OpenAI-compatible** nào (có thể tùy chỉnh `Base URL` cho OpenAI, OpenRouter, Ollama, LM Studio...).
-- **Nhất quán xưng hô & chú giải:** Tự động cập nhật bảng từ điển nhân vật/thuật ngữ (`glossary`) và truyền ngữ cảnh đoạn liền trước để giữ mạch văn; tùy chọn thêm chú giải thuật ngữ/điển cố cuối mỗi chương.
-- **Lưu tiến độ bền vững & dịch tiếp theo checksum:** Từng chương dịch xong được lưu ngay vào SQLite (`data/jobs.db`). Khi chọn lại đúng file cũ (khớp mã SHA-256), ứng dụng tự động khôi phục phiên dịch và chạy tiếp từ chương chưa dịch (`n + 1`), kèm bộ đếm thời gian, nhật ký hoạt động, nút tạm dừng/tiếp tục và đặt lại tiến độ.
-- **Xuất nhiều định dạng & xem trước:** Tải bản dịch bất cứ lúc nào (kể cả khi mới dịch thử vài chương đầu) dưới dạng **PDF** (có mục lục gắn link bấm chuyển trang), **EPUB**, **HTML**, **DOCX**, **PRC**, hoặc **TXT**.
+- **Hai chế độ dịch:**
+  - **Dịch File Truyện:** Hỗ trợ `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, `.txt`; lưu tiến độ từng chương/đoạn vào SQLite, dịch thử `N` mục đầu, tạm dừng/tiếp tục tức thì, và xuất **PDF** (kèm mục lục bấm chuyển trang), **EPUB**, **HTML**, **DOCX**, **PRC**, **TXT**.
+  - **Dịch Văn Bản:** Giao diện 2 cột dịch nhanh đoạn văn (giới hạn mặc định `5.000` từ/chữ Hán), hỗ trợ **streaming chữ trực tiếp** với Ollama local, bấm **Hủy** dừng CPU/GPU ngay lập tức, tự lưu nháp trên trình duyệt, sao chép kèm chú giải và tải `.txt`.
+- **Chọn mô hình trực tiếp trên giao diện:** Chuyển đổi nhanh giữa **Gemini** (mặc định), **Gemma 3 4B**, **Hunyuan MT 1.5 1.8B** và **Hunyuan MT 1.5 7B** (Ollama local); toàn bộ API key và URL nội bộ chỉ nằm ở backend `.env`.
+- **Nhận diện ngôn ngữ tự động + chọn thủ công:** Phân biệt Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh, đồng thời cảnh báo nếu chọn mô hình không hỗ trợ Convert (như Hunyuan MT 1.5).
+- **Khóa tên nhân vật & dịch tiêu đề truyện:** Ô **Tên nhân vật & Ghi chú bắt buộc** giúp cố định tên riêng/xưng hô (đặc biệt hỗ trợ cú pháp `Tên gốc = Tên Việt` cho Hunyuan MT 1.5) và tự động dịch tên truyện, tên tác giả, tiêu đề chương.
+- **Hiển thị thời gian dịch & phục hồi phiên bền vững:** Đếm thời gian dịch trực tiếp khi đang chạy ở cả 2 tab; nhận diện file trùng mã SHA-256 trong `data/jobs.db` để dịch tiếp đúng chỗ còn thiếu.
 
 ---
 
-## 2. How to Run & How to Reset (All OSs) / Hướng dẫn Chạy & Đặt lại
+## 2. How to Run & How to Reset / Hướng dẫn Chạy & Đặt lại
 
 ### A. Configure Environment / Cấu hình `.env`
 
-Copy `.env.example` to `.env` and fill in your AI provider, model, and API key (all AI settings are configured on the backend in `.env`):
+Copy `.env.example` to `.env` and fill in the settings you need (all API keys and AI URLs are read dynamically by the backend from `.env`):
 
-- `DEFAULT_PROVIDER`: `gemini` (default) or `openai_compatible`
-- `DEFAULT_MODEL`: e.g. `gemini-3.5-flash-lite` (or your OpenAI-compatible model name)
-- `DEFAULT_BASE_URL`: Leave empty for Google Gemini; set only when using a custom OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` or `https://openrouter.ai/api/v1`)
-- `GEMINI_API_KEY` / `OPENAI_API_KEY`: Your API key
-- `PORT`: Server port (default `8000`)
+| Variable | Default (`.env.example`) | Description |
+| :--- | :--- | :--- |
+| `DEFAULT_PROVIDER` | `gemini` | `gemini` or `openai_compatible` for the `default` dropdown option |
+| `DEFAULT_MODEL` | `gemini-3.5-flash-lite` | Model name for `default` (`gemini-2.5-flash` fallback if unset) |
+| `DEFAULT_BASE_URL` | *(empty)* | Leave empty for Google Gemini; set for custom endpoints (e.g. `http://localhost:11434/v1` or OpenRouter) |
+| `GEMINI_API_KEY` | *(empty)* | Google Gemini API key |
+| `OPENAI_API_KEY` | *(empty)* | OpenAI / OpenRouter / compatible API key (not needed for local Ollama) |
+| `GEMINI_THINKING_LEVEL` | `minimal` | Gemini thinking budget/level: `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama endpoint (supports `/v1` or base URL; native `/api/chat` is derived automatically) |
+| `GEMMA_LOCAL_MODEL` | `gemma3:4b` | Model tag used by the Gemma Ollama preset |
+| `HUNYUAN_MODEL` | `demonbyron/HY-MT1.5-1.8B` | Model tag used by the Hunyuan MT 1.5 1.8B preset |
+| `HUNYUAN_7B_MODEL` | `demonbyron/HY-MT1.5-7B:latest` | Model tag used by the Hunyuan MT 1.5 7B preset |
+| `OLLAMA_TIMEOUT_SECONDS` | `180` | Hard wall-clock timeout (seconds) per chunk; fails fast without timeout retry storms |
+| `OLLAMA_STALL_TIMEOUT_SECONDS` | `60` | Max idle wait (seconds) between streamed tokens |
+| `OLLAMA_NUM_CTX` | `2048` | Baseline context window for Ollama (auto-expands up to `8192` only if a prompt needs more) |
+| `OLLAMA_KEEP_ALIVE` | `10m` | Keeps the Ollama model loaded in RAM/VRAM between chunks |
+| `OLLAMA_NUM_THREADS` | *(unset)* | Optional CPU thread override (`num_thread`). Leave commented out for auto CPU/GPU behavior |
+| `OLLAMA_CHUNK_SCALE` | `1.0` | Chunk-size multiplier (`0.25`–`4.0`) for all local Ollama presets (e.g. `1.5`–`2.0` on GPU) |
+| `OLLAMA_TEMPERATURE` | `0.15` | Default sampling temperature for Ollama (`0.0` = maximally deterministic, up to `2.0`) |
+| `OLLAMA_TOP_P` | `0.6` | Nucleus sampling `top_p` (`0.05`–`1.0`) |
+| `OLLAMA_TOP_K` | `20` | Top-K candidate pool (`1`–`200`) |
+| `OLLAMA_REPEAT_PENALTY` | `1.08` | Repetition penalty (`1.0`–`2.0`) |
+| `OLLAMA_SEED` | `42` | Fixed RNG seed for reproducible output (set `-1` to disable fixed seed) |
+| `TEXT_TRANSLATION_MAX_WORDS` | `5000` | Word/CJK-character limit in the **Dịch Văn Bản** tab |
+| `PORT` | `8000` | Web server port |
 
 ---
 
@@ -99,6 +122,8 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 Once running, open your browser at: **http://127.0.0.1:8000** (or **http://localhost:8000**).
 
+> **Tip:** If you edit Python files such as `app/config.py` or `app/prompt_profiles.py`, restart `uvicorn` (or pass `--reload` during development) so the server reloads your changes. Edits to `.env` take effect automatically on new translation requests.
+
 #### Run Automated Tests / Chạy kiểm thử
 
 - **Windows:** `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`
@@ -112,7 +137,7 @@ Once running, open your browser at: **http://127.0.0.1:8000** (or **http://local
 
 1. Load the novel file again or click **Mở** next to it under **Phiên dịch gần đây**.
 2. Click **Đặt lại tiến độ** (in the Progress card) and confirm.
-3. All translated chapters, cached glossary entries, and previous errors for that novel are cleared so it starts cleanly from chapter 1.
+3. All translated chapters, cached glossary entries, and previous errors for that novel are cleared so it starts cleanly from chapter 1 (your custom character notes are preserved).
 
 #### Option 2: Full Factory Reset (Delete all saved jobs, history & temporary uploads)
 
@@ -132,3 +157,127 @@ First stop the running server (`Ctrl + C` in the terminal), then delete the loca
   ```
 
 > **Note:** If you only want to reset the SQLite database while keeping the `data/` folder, delete `data/jobs.db`, `data/jobs.db-shm`, and `data/jobs.db-wal`.
+
+---
+
+## 3. Local Ollama Guide: Models, Parameters & Tuning / Hướng dẫn Ollama Local
+
+### A. Pulling Built-in Ollama Models
+
+Before choosing a local Ollama model from the dropdown, pull the model tag in Ollama (make sure Ollama is running at `OLLAMA_BASE_URL`, e.g. `http://localhost:11434`):
+
+```bash
+# General purpose (Convert Hán Việt + Chinese + English)
+ollama pull gemma3:4b
+
+# Fast Chinese/English -> Vietnamese NMT model
+ollama pull demonbyron/HY-MT1.5-1.8B
+
+# Higher-quality 7B Chinese/English -> Vietnamese NMT model (GPU recommended; slow on CPU)
+ollama pull demonbyron/HY-MT1.5-7B:latest
+```
+
+> **Note on Hunyuan MT 1.5 (`HY-MT1.5`):** This model uses Tencent's strict prompt template and only supports raw Chinese (`zh`) and English (`en`), not Hán Việt *convert*. To lock character names in **Tên nhân vật & Ghi chú bắt buộc**, use `Source = Target` lines (for example `隗辛 = Ngỗi Tân` or `林风 = Lâm Phong`).
+
+---
+
+### B. How to Add More Ollama Models to the Dropdown
+
+#### Method 1: Swap or Override a Model in `.env` (No Code Edits)
+
+- **Swap one of the built-in Ollama dropdown slots** by changing its tag in `.env` (and pulling that tag with `ollama pull ...`):
+  ```dotenv
+  GEMMA_LOCAL_MODEL=qwen3:8b
+  ```
+- **Or point the first (`default`) dropdown item to any Ollama model** by setting:
+  ```dotenv
+  DEFAULT_PROVIDER=openai_compatible
+  DEFAULT_BASE_URL=http://localhost:11434/v1
+  DEFAULT_MODEL=qwen3:8b
+  ```
+  When `DEFAULT_BASE_URL` points to a local Ollama URL, the `default` option automatically inherits your `OLLAMA_*` sampling and runtime settings too.
+
+#### Method 2: Add a New Dedicated Preset to the Dropdown ([`app/config.py`](app/config.py))
+
+To add a brand-new item to the **Mô hình dịch** dropdown alongside the existing ones:
+
+1. Pull the model in Ollama (for example: `ollama pull qwen3:8b`).
+2. Open `app/config.py`, find `get_model_presets()`, and append a new dictionary to the returned list:
+
+```python
+{
+    "id": "qwen3_8b",  # Unique lowercase ID saved in DB / sent by UI
+    "label": "Qwen 3 8B — Ollama Local (qwen3:8b)",  # Text shown in dropdown
+    "provider": "openai_compatible",
+    "model": "qwen3:8b",
+    "base_url": ollama_url,
+    "prompt_profile": "compact_local_llm",  # See available profiles below
+    "is_local_ollama": True,
+    "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
+    "supports_genre": True,
+    "supports_footnotes": False,
+    "supports_glossary_extraction": False,
+    "max_chunk_chars": _scaled_chars(1500),
+    "max_chunk_chars_zh": _scaled_chars(1000),
+    "sampling_options": dict(ollama_sampling),
+    "hint": "Chạy local qua Ollama — hỗ trợ Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh.",
+},
+```
+
+3. Restart `uvicorn` and refresh the browser (the frontend reads `/api/defaults` automatically, so no HTML/JS edits are needed).
+
+**Choosing the right `prompt_profile` (defined in [`app/prompt_profiles.py`](app/prompt_profiles.py)):**
+- `"compact_local_llm"`: Recommended for most local instruction-tuned LLMs (`gemma3`, `qwen3`, `llama3`, `mistral`). Uses a short, low-token system prompt, outputs plain text without XML/JSON overhead, supports `vi_convert` / `zh` / `en` + genre, and filters `Key = Value` notes per chunk.
+- `"hunyuan_mt"`: Specific to Tencent `HY-MT1.5` models (no system prompt, native Terminology Intervention `参考下面的翻译：\n{src} 翻译成 {dst}`).
+- `"literary_llm"`: Rich literary profile with optional `<TITLE>`, `<FOOTNOTES>`, and `<GLOSSARY_JSON>` extraction (best for frontier APIs like Gemini or large 14B+ LLMs on GPU).
+- Need a custom prompt format for a new model family? Subclass `PromptProfile` in `app/prompt_profiles.py` and register it with `register_prompt_profile(MyCustomProfile())`.
+
+---
+
+### C. How to Adjust Model Parameters (`.env`)
+
+All local Ollama models share a balanced, deterministic baseline out of the box (`temperature=0.15`, `top_p=0.6`, `top_k=20`, `repeat_penalty=1.08`, `seed=42`) and can be tuned globally in `.env` **without restarting the server**:
+
+#### 1. Determinism vs. Variety
+- **Maximum determinism** (nearly identical output when translating the same text twice):
+  ```dotenv
+  OLLAMA_TEMPERATURE=0.0
+  OLLAMA_SEED=42
+  OLLAMA_REPEAT_PENALTY=1.08
+  ```
+- **Balanced default (recommended for multiple models):**
+  ```dotenv
+  OLLAMA_TEMPERATURE=0.15
+  OLLAMA_TOP_P=0.6
+  OLLAMA_TOP_K=20
+  OLLAMA_REPEAT_PENALTY=1.08
+  OLLAMA_SEED=42
+  ```
+- **More varied / literary phrasing:**
+  ```dotenv
+  OLLAMA_TEMPERATURE=0.4
+  OLLAMA_TOP_P=0.85
+  OLLAMA_TOP_K=40
+  OLLAMA_SEED=-1
+  ```
+  *(Note: If a retry is triggered after an invalid/truncated chunk, the backend automatically increments `seed + attempt` so the retry does not repeat the same broken output.)*
+
+#### 2. GPU vs. CPU / WSL Speed Tuning
+- **If you have a dedicated GPU:** Increase chunk sizes and context for faster throughput and fewer chunk boundaries:
+  ```dotenv
+  OLLAMA_CHUNK_SCALE=1.5
+  OLLAMA_NUM_CTX=4096
+  OLLAMA_TIMEOUT_SECONDS=120
+  ```
+- **If you run Ollama on CPU / inside Ubuntu WSL:**
+  - Keep `OLLAMA_CHUNK_SCALE=1.0` (uses smaller CPU-safe chunks: `500` zh chars for `HY-MT1.5-7B`, `800` zh for `HY-MT1.5-1.8B`, `1000` zh for `gemma3:4b`) and `OLLAMA_NUM_CTX=2048`.
+  - If a 7B model exceeds `180s` on CPU, either switch to `HY-MT1.5-1.8B` / `gemma3:4b`, or increase `OLLAMA_TIMEOUT_SECONDS=300`.
+  - In the environment where Ollama runs (e.g. WSL `~/.bashrc` or systemd unit), enabling Flash Attention and quantized KV cache significantly speeds up CPU/low-VRAM inference:
+    ```bash
+    export OLLAMA_FLASH_ATTENTION=1
+    export OLLAMA_KV_CACHE_TYPE=q8_0
+    ```
+  - On Windows machines, running Ollama **natively on Windows** instead of inside WSL2 avoids VM memory/scheduling overhead.
+
+#### 3. Per-Preset Custom Sampling (Optional, in `app/config.py`)
+If one specific preset in `get_model_presets()` needs different sampling options from your global `.env` settings, pass explicit keys in `"sampling_options"` for that preset (for example `{"temperature": 0.0, "repeat_penalty": 1.12}`) instead of `dict(ollama_sampling)`.

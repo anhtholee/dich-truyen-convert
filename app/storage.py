@@ -72,7 +72,10 @@ class JobStorage:
                     filename TEXT NOT NULL,
                     file_checksum TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL,
+                    original_title TEXT NOT NULL DEFAULT '',
                     author TEXT NOT NULL DEFAULT '',
+                    original_author TEXT NOT NULL DEFAULT '',
+                    title_translated INTEGER NOT NULL DEFAULT 0,
                     source_format TEXT NOT NULL,
                     split_mode TEXT NOT NULL,
                     has_chapters INTEGER NOT NULL,
@@ -83,6 +86,7 @@ class JobStorage:
                     provider TEXT NOT NULL,
                     model TEXT NOT NULL,
                     base_url TEXT NOT NULL DEFAULT '',
+                    model_preset TEXT NOT NULL DEFAULT 'default',
                     source_lang TEXT NOT NULL DEFAULT 'vi_convert',
                     genre TEXT NOT NULL DEFAULT 'auto',
                     include_footnotes INTEGER NOT NULL DEFAULT 1,
@@ -127,6 +131,10 @@ class JobStorage:
                 ("jobs", "approx_token_count", "INTEGER NOT NULL DEFAULT -1"),
                 ("jobs", "source_lang", "TEXT NOT NULL DEFAULT 'vi_convert'"),
                 ("jobs", "custom_notes", "TEXT NOT NULL DEFAULT ''"),
+                ("jobs", "original_title", "TEXT NOT NULL DEFAULT ''"),
+                ("jobs", "original_author", "TEXT NOT NULL DEFAULT ''"),
+                ("jobs", "title_translated", "INTEGER NOT NULL DEFAULT 0"),
+                ("jobs", "model_preset", "TEXT NOT NULL DEFAULT 'default'"),
                 ("chapters", "partial_state_json", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 try:
@@ -159,19 +167,21 @@ class JobStorage:
             conn.execute(
                 """
                 INSERT INTO jobs (
-                    id, filename, file_checksum, title, author, source_format, split_mode, has_chapters,
+                    id, filename, file_checksum, title, original_title, author, original_author, title_translated, source_format, split_mode, has_chapters,
                     total_units, target_units, completed_units, current_unit,
                     provider, model, base_url, source_lang, genre, include_footnotes,
                     status, status_message, error_message, glossary_json,
                     word_count, approx_token_count,
                     created_at, updated_at, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, 'queued', 'Đang chuẩn bị...', '', '{}', ?, ?, ?, ?, '', '')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, 'queued', 'Đang chuẩn bị...', '', '{}', ?, ?, ?, ?, '', '')
                 """,
                 (
                     job_id,
                     filename,
                     file_checksum,
                     parsed.title,
+                    parsed.title,
+                    parsed.author,
                     parsed.author,
                     parsed.source_format,
                     split_result.split_mode,
@@ -207,7 +217,11 @@ class JobStorage:
         d = dict(row)
         d["has_chapters"] = bool(d["has_chapters"])
         d["include_footnotes"] = bool(d["include_footnotes"])
+        d["title_translated"] = bool(d.get("title_translated") or 0)
+        d["original_title"] = d.get("original_title") or d.get("title") or ""
+        d["original_author"] = d.get("original_author") or d.get("author") or ""
         d["custom_notes"] = d.get("custom_notes") or ""
+        d["model_preset"] = d.get("model_preset") or "default"
         try:
             d["glossary"] = json.loads(d["glossary_json"] or "{}")
         except json.JSONDecodeError:
@@ -331,6 +345,11 @@ class JobStorage:
         self,
         job_id: str,
         *,
+        title: Optional[str] = None,
+        original_title: Optional[str] = None,
+        author: Optional[str] = None,
+        original_author: Optional[str] = None,
+        title_translated: Optional[bool] = None,
         status: Optional[str] = None,
         status_message: Optional[str] = None,
         error_message: Optional[str] = None,
@@ -341,6 +360,7 @@ class JobStorage:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         base_url: Optional[str] = None,
+        model_preset: Optional[str] = None,
         started_at: Optional[str] = None,
         finished_at: Optional[str] = None,
     ) -> None:
@@ -348,6 +368,10 @@ class JobStorage:
         values: list[Any] = [_utc_now()]
 
         mapping = {
+            "title": title,
+            "original_title": original_title,
+            "author": author,
+            "original_author": original_author,
             "status": status,
             "status_message": status_message,
             "error_message": error_message,
@@ -357,9 +381,13 @@ class JobStorage:
             "provider": provider,
             "model": model,
             "base_url": base_url,
+            "model_preset": model_preset,
             "started_at": started_at,
             "finished_at": finished_at,
         }
+        if title_translated is not None:
+            fields.append("title_translated = ?")
+            values.append(1 if title_translated else 0)
         for col, val in mapping.items():
             if val is not None:
                 fields.append(f"{col} = ?")
@@ -592,7 +620,10 @@ class JobStorage:
             conn.execute(
                 """
                 UPDATE jobs
-                SET completed_units = 0, current_unit = 0, status = 'queued',
+                SET title = CASE WHEN original_title != '' THEN original_title ELSE title END,
+                    author = CASE WHEN original_author != '' THEN original_author ELSE author END,
+                    title_translated = 0,
+                    completed_units = 0, current_unit = 0, status = 'queued',
                     status_message = 'Đã đặt lại tiến độ. Sẵn sàng dịch lại từ đầu.',
                     error_message = '', glossary_json = '{}',
                     started_at = '', finished_at = '', updated_at = ?

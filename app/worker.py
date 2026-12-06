@@ -1,14 +1,36 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
-from app.config import get_max_chunk_chars
+from app.config import get_max_chunk_chars, resolve_model_preset
+from app.prompt_profiles import get_prompt_profile
 from app.splitter import split_long_chapter_for_llm
 from app.storage import JobStorage
-from app.translator import merge_glossary, translate_chunk_with_retry, validate_chunk_translation
+from app.translator import (
+    _CJK_LANG_RE,
+    merge_glossary,
+    translate_book_metadata,
+    translate_chunk_with_retry,
+    validate_chunk_translation,
+)
+
+_BARE_CHAPTER_HEADER_RE = re.compile(
+    r"^(?:chương|hồi|phần|đoạn|quyển|chapter|part)\s*\d+$",
+    re.IGNORECASE,
+)
+
+
+def _should_translate_chapter_title(title: str, source_lang: str) -> bool:
+    clean = (title or "").strip()
+    if not clean or _BARE_CHAPTER_HEADER_RE.fullmatch(clean):
+        return False
+    if source_lang == "zh" and not _CJK_LANG_RE.search(clean):
+        return False
+    return True
 
 
 def _utc_now() -> str:
@@ -48,6 +70,7 @@ class TranslationWorkerManager:
         provider: Optional[str] = None,
         model: Optional[str] = None,
         base_url: Optional[str] = None,
+        model_preset: Optional[str] = None,
     ) -> None:
         with self._lock:
             if api_key.strip():
@@ -75,6 +98,8 @@ class TranslationWorkerManager:
                 updates["model"] = model
             if base_url is not None:
                 updates["base_url"] = base_url
+            if model_preset:
+                updates["model_preset"] = model_preset
 
             self.storage.update_job_status(job_id, **updates)
 
@@ -98,7 +123,7 @@ class TranslationWorkerManager:
                 ev.set()
                 self.storage.update_job_status(
                     job_id,
-                    status_message="Đang tạm dừng sau bước hiện tại...",
+                    status_message="Đang tạm dừng (đang hủy luồng AI hiện tại và lưu tiến độ)...",
                 )
                 return True
         return False
@@ -111,9 +136,66 @@ class TranslationWorkerManager:
 
             api_key = self.get_api_key(job_id)
             source_lang = job.get("source_lang") or "vi_convert"
-            max_chunk_chars = get_max_chunk_chars(source_lang)
+            model_spec = resolve_model_preset(
+                job.get("model_preset"),
+                provider=job["provider"],
+                model=job["model"],
+                base_url=job["base_url"],
+            )
+            prompt_profile_name = model_spec["prompt_profile"]
+            sampling_options = model_spec.get("sampling_options")
+            profile = get_prompt_profile(prompt_profile_name)
+            eff_footnotes = bool(job["include_footnotes"]) and profile.supports_footnotes
+            max_chunk_chars = get_max_chunk_chars(source_lang, model_spec)
             glossary = dict(job.get("glossary") or {})
             target_units = int(job["target_units"])
+            custom_notes = str(job.get("custom_notes") or "")
+
+            if not job.get("title_translated"):
+                if stop_event.is_set():
+                    completed_count = self.storage.recount_completed(job_id)
+                    self.storage.update_job_status(
+                        job_id,
+                        status="paused",
+                        completed_units=completed_count,
+                        finished_at=_utc_now(),
+                        status_message=f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch).",
+                    )
+                    return
+
+                self.storage.update_job_status(
+                    job_id,
+                    status="running",
+                    status_message=f"Đang dịch tên truyện: {job['title']}...",
+                )
+                orig_title = str(job.get("original_title") or job["title"])
+                orig_author = str(job.get("original_author") or job.get("author") or "")
+                tr_book_title, tr_author = translate_book_metadata(
+                    provider=job["provider"],
+                    model=job["model"],
+                    base_url=job["base_url"],
+                    api_key=api_key,
+                    title=orig_title,
+                    author=orig_author,
+                    source_lang=source_lang,
+                    genre=job["genre"],
+                    custom_notes=custom_notes,
+                    prompt_profile=prompt_profile_name,
+                    sampling_options=sampling_options,
+                    stop_event=stop_event,
+                )
+                self.storage.update_job_status(
+                    job_id,
+                    title=tr_book_title,
+                    original_title=orig_title,
+                    author=tr_author,
+                    original_author=orig_author,
+                    title_translated=True,
+                    status_message=f"Đã dịch tên truyện: {tr_book_title}",
+                )
+                job["title"] = tr_book_title
+                job["author"] = tr_author
+
             chapters = self.storage.get_chapters(job_id, only_completed=False)
 
             for ch in chapters:
@@ -130,6 +212,7 @@ class TranslationWorkerManager:
                         job_id,
                         status="paused",
                         completed_units=completed_count,
+                        finished_at=_utc_now(),
                         status_message=f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch).",
                     )
                     return
@@ -177,6 +260,7 @@ class TranslationWorkerManager:
                             job_id,
                             status="paused",
                             completed_units=completed_count,
+                            finished_at=_utc_now(),
                             status_message=f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch).",
                         )
                         return
@@ -199,35 +283,65 @@ class TranslationWorkerManager:
                             status_message=f"Đang thử lại ({attempt}/{max_attempts}) sau {delay:.0f}s cho {ch['title']}{reason}...",
                         )
 
+                    total_units = int(job["total_units"])
+                    need_inline_title = (
+                        sub_i == 1
+                        and bool(job["has_chapters"])
+                        and not profile.needs_separate_chapter_title_call
+                        and _should_translate_chapter_title(ch["title"], source_lang)
+                    )
+                    need_glossary = (unit_idx < total_units or sub_i < len(sub_chunks))
+
                     res = translate_chunk_with_retry(
                         provider=job["provider"],
                         model=job["model"],
                         base_url=job["base_url"],
                         api_key=api_key,
                         genre=job["genre"],
-                        include_footnotes=bool(job["include_footnotes"]),
+                        include_footnotes=eff_footnotes,
                         title=ch["title"],
                         source_chunk=sub_text,
                         glossary=glossary,
                         source_lang=source_lang,
-                        custom_notes=str(job.get("custom_notes") or ""),
+                        custom_notes=custom_notes,
                         previous_tail=previous_tail,
+                        prompt_profile=prompt_profile_name,
+                        sampling_options=sampling_options,
                         stop_event=stop_event,
                         on_retry=_on_retry,
+                        include_title=need_inline_title,
+                        include_glossary=need_glossary,
                     )
 
                     total_retries += res.retries_used
-                    if sub_i == 1 and res.translated_title and job["has_chapters"]:
-                        translated_title = res.translated_title
+                    if sub_i == 1 and job["has_chapters"]:
+                        if profile.needs_separate_chapter_title_call and _should_translate_chapter_title(ch["title"], source_lang):
+                            translated_title, _ = translate_book_metadata(
+                                provider=job["provider"],
+                                model=job["model"],
+                                base_url=job["base_url"],
+                                api_key=api_key,
+                                title=ch["title"],
+                                author="",
+                                source_lang=source_lang,
+                                genre=job["genre"],
+                                custom_notes=custom_notes,
+                                prompt_profile=prompt_profile_name,
+                                sampling_options=sampling_options,
+                                stop_event=stop_event,
+                            )
+                        elif need_inline_title and res.translated_title:
+                            translated_title = res.translated_title
 
                     translated_parts.append(res.translated_text.strip())
-                    if res.footnotes_text.strip():
+                    if eff_footnotes and res.footnotes_text.strip():
                         footnote_parts.append(res.footnotes_text.strip())
 
-                    glossary = merge_glossary(glossary, res.glossary_updates)
-                    # Keep last ~600 chars of translated sub-chunk for continuity
+                    if profile.supports_glossary:
+                        glossary = merge_glossary(glossary, res.glossary_updates)
+                    # Keep last ~300 chars of translated sub-chunk for continuity
                     paras = [p.strip() for p in res.translated_text.split("\n\n") if p.strip()]
-                    previous_tail = "\n\n".join(paras[-2:])[-700:] if paras else ""
+                    previous_tail = "\n\n".join(paras[-2:])[-300:] if paras else ""
 
                     # Checkpoint multi-chunk chapter progress after each finished sub-chunk
                     if len(sub_chunks) > 1 and sub_i < len(sub_chunks):
@@ -310,6 +424,7 @@ class TranslationWorkerManager:
                     job_id,
                     status="paused",
                     completed_units=completed_count,
+                    finished_at=_utc_now(),
                     status_message=f"Đã tạm dừng ({completed_count}/{job['target_units']} mục đã dịch).",
                 )
         except Exception as exc:
@@ -326,6 +441,7 @@ class TranslationWorkerManager:
                 job_id,
                 status="failed",
                 completed_units=completed_count,
+                finished_at=_utc_now(),
                 error_message=str(exc),
                 status_message=f"Gặp lỗi: {exc}",
             )

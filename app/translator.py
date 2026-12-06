@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import threading
@@ -8,33 +9,27 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 
+import httpx
 from google import genai
 from google.genai import types as genai_types
 from openai import OpenAI
 
-from app.config import MAX_RETRIES, get_gemini_thinking_level, get_max_chunk_chars, load_skill_rules
+from app.config import (
+    MAX_RETRIES,
+    get_gemini_thinking_level,
+    get_max_chunk_chars,
+    get_ollama_native_chat_url,
+    get_ollama_runtime_config,
+    is_local_ollama_url,
+)
+from app.prompt_profiles import (
+    GENRE_LABELS,
+    SOURCE_LANG_LABELS,
+    LiteraryLLMProfile,
+    extract_tag as _extract_tag,
+    get_prompt_profile,
+)
 from app.splitter import split_long_chapter_for_llm
-
-
-SOURCE_LANG_LABELS = {
-    "auto": "Tự động nhận diện",
-    "vi_convert": "Truyện convert Hán Việt",
-    "zh": "Tiếng Trung gốc (Raw)",
-    "en": "Tiếng Anh (English)",
-}
-
-GENRE_LABELS = {
-    "auto": "Tự động nhận diện thể loại từ nội dung",
-    "tien_hiep": "Tiên hiệp / Huyền huyễn (văn phong cổ kính, tráng lệ, Hán Việt chuẩn xác)",
-    "kiem_hiep": "Kiếm hiệp / Cổ trang (hào sảng, giang hồ, cổ phong tự nhiên)",
-    "quyen_muu": "Quyền mưu / Lịch sử (uy nghiêm, súc tích, chuẩn mực triều chính)",
-    "do_thi": "Đô thị / Đời thường / Hài hước (tự nhiên, gãy gọn, khẩu ngữ đời thường)",
-    "ngon_tinh": "Ngôn tình / Tâm lý (tinh tế, giàu cảm xúc, mượt mà)",
-    "khoa_huyen": "Khoa huyễn / Mạt thế (mạch lạc, dứt khoát, thuật ngữ hiện đại)",
-    "fantasy": "Fantasy / Kỳ ảo phương Tây (hùng tráng, huyền bí, thuật ngữ ma pháp chuẩn xác)",
-    "trinh_tham": "Trinh thám / Kinh dị / Giật gân (sắc bén, kịch tính, dồn dập)",
-    "van_hoc": "Văn học / Đời sống / Lịch sử phương Tây (tinh tế, giàu chất văn, tự nhiên)",
-}
 
 _CJK_LANG_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
 _VI_DIACRITIC_RE = re.compile(
@@ -78,12 +73,17 @@ def detect_source_language(texts: Iterable[str]) -> str:
         latin_count += len(_LATIN_ASCII_RE.findall(snippet))
 
     total_letters = cjk_count + vi_count + latin_count
-    if cjk_count >= 20 and (cjk_count / max(1, total_letters)) >= 0.15:
-        return "zh"
-    if (vi_count / max(1, latin_count + vi_count)) >= 0.04:
+    if total_letters == 0:
         return "vi_convert"
-    if latin_count >= 20:
+    cjk_ratio = cjk_count / total_letters
+    if (cjk_count >= 2 and cjk_ratio >= 0.30) or (cjk_count >= 20 and cjk_ratio >= 0.15):
+        return "zh"
+    if vi_count >= 1 and (vi_count / max(1, latin_count + vi_count)) >= 0.04:
+        return "vi_convert"
+    if latin_count >= 3:
         return "en"
+    if cjk_count > 0:
+        return "zh"
     return "vi_convert"
 
 
@@ -96,72 +96,23 @@ class TranslationChunkResult:
     retries_used: int = 0
 
 
-def _build_system_prompt(genre: str, include_footnotes: bool, source_lang: str = "vi_convert") -> str:
-    genre_desc = GENRE_LABELS.get(genre, GENRE_LABELS["auto"])
+_LITERARY_PROFILE = LiteraryLLMProfile()
 
-    if source_lang == "zh":
-        role_and_rules = """Bạn là dịch giả văn học Trung - Việt chuyên nghiệp, am hiểu sâu sắc văn hóa Á Đông, Hán tự giản thể/phồn thể, cổ văn lẫn văn phong mạng hiện đại.
 
-NGUYÊN TẮC DỊCH TỪ TIẾNG TRUNG GỐC SANG TIẾNG VIỆT:
-1. Dịch trực tiếp từ tiếng Trung (Giản thể / Phồn thể) sang tiếng Việt văn học mượt mà, giàu hình ảnh, giữ trọn thần thái và sắc thái biểu cảm của nguyên tác.
-2. Tuyệt đối KHÔNG để sót chữ Hán nguyên bản trong phần <TRANSLATION> (trừ trường hợp cực kỳ đặc biệt có chú thích). Chuyển âm Hán Việt chuẩn xác cho tên riêng, địa danh, chiêu thức, cảnh giới tu luyện, phẩm cấp, chức quan; dịch thuần Việt tự nhiên phần tự sự và đối thoại.
-3. Không dịch word-by-word hay giữ cấu trúc ngữ pháp Hán văn; chia đoạn hợp lý, xuống dòng mỗi khi đổi người nói, dùng dấu câu tiếng Việt chuẩn.
-4. Thống nhất xưng hô theo vai vế và bối cảnh (Ta – Ngươi, Huynh – Đệ, Tại hạ – Các hạ, Trẫm – Ái khanh, Tôi – Anh/Em/Cô...); dịch mượt cả thẻ <TITLE> sang tiếng Việt; ghi cặp Tên/Thuật ngữ tiếng Trung -> Cách dịch Hán Việt/tiếng Việt vào <GLOSSARY_JSON>."""
-        glossary_example = '{"characters": {"林风": "Lâm Phong (nam chính, xưng Ta - Ngươi)"}, "terms": {"灵气": "Linh khí"}}'
-    elif source_lang == "en":
-        role_and_rules = """Bạn là dịch giả văn học Anh - Việt chuyên nghiệp, am hiểu văn học phương Tây, văn hóa Anh-Mỹ, thành ngữ, khẩu ngữ và các dòng tiểu thuyết Fantasy, Trinh thám, Văn học hiện đại, Khoa huyễn.
-
-NGUYÊN TẮC DỊCH TỪ TIẾNG ANH SANG TIẾNG VIỆT:
-1. Dịch thoát ý, tự nhiên và giàu chất văn tiếng Việt; tránh lối dịch máy/dịch từng từ (không lạm dụng "bị/được" kiểu câu bị động tiếng Anh, không lặp máy móc "anh ấy/cô ấy/nó/họ" khi ngữ cảnh tiếng Việt đã rõ chủ ngữ).
-2. Xử lý thành ngữ, tiếng lóng, cụm động từ (phrasal verbs) và chơi chữ theo ngữ nghĩa tương đương tự nhiên trong tiếng Việt.
-3. Chọn hệ thống xưng hô tiếng Việt tinh tế và nhất quán theo mối quan hệ & bối cảnh truyện (ví dụ: Tôi – Anh/Chị/Cô/Ông, Cậu – Tớ, Ta – Ngươi cho bối cảnh Fantasy/cổ đại phương Tây).
-4. Giữ nguyên tên riêng phương Tây chuẩn mực hoặc phiên âm quen thuộc nhất quán; dịch thống nhất danh hiệu, địa danh, hệ thống ma pháp/thuật ngữ thế giới quan và ghi vào <GLOSSARY_JSON>; dịch tự nhiên cả tiêu đề chương trong <TITLE>."""
-        glossary_example = '{"characters": {"Arthur": "Arthur (hiệp sĩ, xưng Ta - Ngươi / Tôi - Ngài)"}, "terms": {"Arcane Citadel": "Thành Cổ Bí Thuật"}}'
-    else:
-        skill_rules = load_skill_rules()
-        role_and_rules = f"""Bạn là chuyên gia dịch thuật và biên tập tiểu thuyết Trung Quốc (chuyển từ bản Hán Việt convert thô sang tiếng Việt văn học mượt mà, chuẩn mực).
-
-Dưới đây là tài liệu hướng dẫn chuyên môn bắt buộc phải tuân thủ:
----
-{skill_rules}
----
-
-NGUYÊN TẮC CHỈNH SỬA CONVERT THÔ:
-- Xử lý triệt để văn phong convert: loại bỏ "đích, địa, liễu, tại, bả, một cái..." thừa thãi; đảo trật tự ngữ pháp cho thuần Việt; chia đoạn hợp lý, xuống dòng mỗi khi đổi người nói, dùng dấu câu tiếng Việt chuẩn."""
-        glossary_example = '{"characters": {"Tên nhân vật": "Vai vế / xưng hô (vd: Ta - Ngươi, Huynh - Đệ)"}, "terms": {"Từ Hán Việt / thuật ngữ": "Cách dịch thống nhất"}}'
-
-    if include_footnotes:
-        if source_lang == "en":
-            footnote_instruction = (
-                "4. Trong thẻ <FOOTNOTES>...</FOOTNOTES>, liệt kê và giải thích ngắn gọn bằng gạch đầu dòng các thành ngữ phương Tây, điển tích văn hóa/lịch sử, chơi chữ hoặc thuật ngữ thế giới quan thực sự cần thiết cho người đọc (nếu không có thì để trống bên trong thẻ)."
-            )
-        else:
-            footnote_instruction = (
-                "4. Trong thẻ <FOOTNOTES>...</FOOTNOTES>, liệt kê và giải thích ngắn gọn bằng gạch đầu dòng các thành ngữ, điển cố, tên kinh sách, chức quan hoặc thuật ngữ đặc thù thực sự cần thiết để người đọc hiểu sâu hơn (nếu không có thuật ngữ nào cần chú giải thì để trống bên trong thẻ)."
-            )
-    else:
-        footnote_instruction = "4. Không xuất chú giải: để trống hoàn toàn thẻ <FOOTNOTES></FOOTNOTES>."
-
-    return f"""{role_and_rules}
-
-QUY TẮC CHUNG BẮT BUỘC CHO LẦN DỊCH NÀY:
-1. Thể loại ưu tiên: {genre_desc}.
-2. Giữ trọn vẹn toàn bộ tình tiết, lời thoại và ý nghĩa nguyên tác. Không tự ý cắt xén tình tiết, không bỏ sót câu văn, không bình luận ngoài lề.
-3. Đảm bảo trình bày rõ ràng: tách đoạn mạch lạc, mỗi lượt thoại của một nhân vật nên xuống dòng rõ ràng theo chuẩn xuất bản tiếng Việt.
-{footnote_instruction}
-5. Tuân thủ tuyệt đối mục "QUY TẮC TÊN NHÂN VẬT & GHI CHÚ BẮT BUỘC" (nếu có) và các tên/thuật ngữ đã khóa trong "Bảng nhân vật & thuật ngữ cần giữ nhất quán"; tuyệt đối KHÔNG tự ý đổi sang tên gọi khác giữa các chương.
-6. BẮT BUỘC trả về đúng cấu trúc thẻ sau (không thêm markdown code fence bọc ngoài):
-<TITLE>Tiêu đề chương đã dịch mượt (nếu đầu vào không có tiêu đề riêng thì giữ nguyên hoặc ghi ngắn gọn)</TITLE>
-<TRANSLATION>
-Toàn bộ nội dung đã dịch mượt...
-</TRANSLATION>
-<FOOTNOTES>
-Các chú giải (nếu bật và có thuật ngữ cần giải thích, ngược lại để trống)
-</FOOTNOTES>
-<GLOSSARY_JSON>
-{glossary_example}
-</GLOSSARY_JSON>
-Chỉ đưa vào <GLOSSARY_JSON> những nhân vật hoặc thuật ngữ quan trọng MỚI xuất hiện hoặc cần giữ cố định cho các phần/chương sau (tối đa 10 mục mới mỗi lần)."""
+def _build_system_prompt(
+    genre: str,
+    include_footnotes: bool,
+    source_lang: str = "vi_convert",
+    include_title: bool = True,
+    include_glossary: bool = True,
+) -> str:
+    return _LITERARY_PROFILE.build_system_prompt(
+        genre,
+        include_footnotes,
+        source_lang=source_lang,
+        include_title=include_title,
+        include_glossary=include_glossary,
+    )
 
 
 def _select_relevant_glossary_items(
@@ -197,16 +148,16 @@ def _format_glossary(glossary: dict[str, Any], source_chunk: str = "") -> str:
     chars = glossary.get("characters") or {}
     terms = glossary.get("terms") or {}
     if not chars and not terms:
-        return "(Chưa có thuật ngữ/nhân vật nào được ghi nhận)"
+        return ""
     lines: list[str] = []
-    selected_chars = _select_relevant_glossary_items(chars, source_chunk, recent_limit=30)
-    selected_terms = _select_relevant_glossary_items(terms, source_chunk, recent_limit=20)
+    selected_chars = _select_relevant_glossary_items(chars, source_chunk, recent_limit=6)
+    selected_terms = _select_relevant_glossary_items(terms, source_chunk, recent_limit=4)
     if selected_chars:
         lines.append("Nhân vật & Xưng hô:")
         for k, v in selected_chars:
             lines.append(f"- {k}: {v}")
     if selected_terms:
-        lines.append("Thuật ngữ cố định:")
+        lines.append("Thuật ngữ:")
         for k, v in selected_terms:
             lines.append(f"- {k}: {v}")
     return "\n".join(lines)
@@ -255,71 +206,53 @@ def validate_chunk_translation(
     if "<TRANSLATION>" in upper or "<GLOSSARY_JSON>" in upper:
         return "Bản dịch còn lẫn thẻ kỹ thuật từ AI"
     if source_lang == "zh":
-        if len(src_clean) >= 200 and len(tr_clean) < max(120, int(len(src_clean) * 0.9)):
-            return "Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc"
+        src_cjk = len(_CJK_LANG_RE.findall(src_clean))
+        tr_non_ws = len(re.sub(r"\s+", "", tr_clean))
+        if src_cjk >= 150 and tr_non_ws < max(100, int(src_cjk * 0.65)):
+            return (
+                f"Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc "
+                f"(gốc: {src_cjk} chữ Hán, dịch: {tr_non_ws} ký tự)"
+            )
+        if src_cjk < 150 and len(src_clean) >= 500 and len(tr_clean) < max(120, int(len(src_clean) * 0.35)):
+            return (
+                f"Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc "
+                f"(gốc: {len(src_clean)} ký tự, dịch: {len(tr_clean)} ký tự)"
+            )
         cjk_left = len(_CJK_LANG_RE.findall(tr_clean))
         if cjk_left > max(15, int(len(tr_clean) * 0.15)):
             return "Bản dịch còn sót nhiều chữ Hán chưa được dịch"
     elif len(src_clean) >= 500 and len(tr_clean) < max(120, int(len(src_clean) * 0.35)):
-        return "Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc"
+        return (
+            f"Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc "
+            f"(gốc: {len(src_clean)} ký tự, dịch: {len(tr_clean)} ký tự)"
+        )
     return None
 
 
-def _extract_tag(text: str, tag: str) -> str:
-    pattern = re.compile(rf"<{tag}>\s*(.*?)\s*</{tag}>", re.DOTALL | re.IGNORECASE)
-    match = pattern.search(text)
-    return match.group(1).strip() if match else ""
-
-
 def _parse_llm_response(raw: str, fallback_title: str, include_footnotes: bool) -> TranslationChunkResult:
-    cleaned = raw.strip()
-    title = _extract_tag(cleaned, "TITLE") or fallback_title
-    translation = _extract_tag(cleaned, "TRANSLATION")
-    footnotes = _extract_tag(cleaned, "FOOTNOTES") if include_footnotes else ""
-    glossary_raw = _extract_tag(cleaned, "GLOSSARY_JSON")
-
-    if not translation:
-        # Fallback if model didn't emit tags: remove structured blocks before stray tags
-        stripped = re.sub(
-            r"<(?:GLOSSARY_JSON|FOOTNOTES|TITLE)>\s*.*?\s*</(?:GLOSSARY_JSON|FOOTNOTES|TITLE)>",
-            "",
-            cleaned,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-        stripped = re.sub(r"</?(?:TITLE|TRANSLATION|FOOTNOTES|GLOSSARY_JSON)>", "", stripped, flags=re.IGNORECASE).strip()
-        translation = stripped
-
-    glossary_updates: dict[str, dict[str, str]] = {"characters": {}, "terms": {}}
-    if glossary_raw:
-        try:
-            # Strip accidental code fences inside tag
-            json_candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", glossary_raw.strip(), flags=re.IGNORECASE)
-            parsed = json.loads(json_candidate)
-            if isinstance(parsed, dict):
-                chars = parsed.get("characters") or {}
-                terms = parsed.get("terms") or {}
-                if isinstance(chars, dict):
-                    glossary_updates["characters"] = {
-                        str(k): str(v) for k, v in chars.items() if k and v
-                    }
-                if isinstance(terms, dict):
-                    glossary_updates["terms"] = {
-                        str(k): str(v) for k, v in terms.items() if k and v
-                    }
-        except Exception:
-            pass
-
+    parsed = _LITERARY_PROFILE.parse_chunk_response(
+        raw,
+        fallback_title=fallback_title,
+        include_footnotes=include_footnotes,
+    )
     return TranslationChunkResult(
-        translated_title=title,
-        translated_text=translation,
-        footnotes_text=footnotes,
-        glossary_updates=glossary_updates,
+        translated_title=parsed.translated_title,
+        translated_text=parsed.translated_text,
+        footnotes_text=parsed.footnotes_text,
+        glossary_updates=parsed.glossary_updates,
     )
 
 
+class OllamaTimeoutError(RuntimeError):
+    """Raised when a local Ollama generation exceeds wall-clock or stall limits."""
+
+
 def _is_non_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, OllamaTimeoutError):
+        return True
     msg = str(exc).lower()
     non_retry_markers = (
+        "ollama mất quá nhiều thời gian",
         "api_key_invalid",
         "api key not valid",
         "invalid api key",
@@ -342,6 +275,12 @@ def _is_non_retryable_error(exc: Exception) -> bool:
         " 403 ",
         "model_not_found",
         "does not exist",
+        "không kết nối được tới ollama",
+        "chưa tìm thấy mô hình",
+        "connection refused",
+        "connecterror",
+        "failed to establish a new connection",
+        "winerror 10061",
     )
     if any(m in msg for m in non_retry_markers):
         return True
@@ -409,25 +348,260 @@ def _call_openai_compatible(
     api_key: str,
     base_url: str,
     model: str,
-    system_prompt: str,
+    system_prompt: Optional[str],
     user_prompt: str,
+    sampling_options: Optional[dict[str, Any]] = None,
 ) -> str:
-    kwargs: dict[str, Any] = {"api_key": api_key or "EMPTY", "timeout": 120.0}
-    if base_url.strip():
-        kwargs["base_url"] = base_url.strip()
+    clean_base = base_url.strip()
+    kwargs: dict[str, Any] = {"api_key": api_key or "ollama", "timeout": 180.0}
+    if clean_base:
+        kwargs["base_url"] = clean_base
     client = OpenAI(**kwargs)
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        temperature=0.35,
-    )
+
+    messages: list[dict[str, str]] = []
+    if system_prompt and system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": user_prompt})
+
+    opts = sampling_options or {}
+    req_kwargs: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(opts.get("temperature", 0.35)),
+    }
+    if opts.get("top_p") is not None:
+        req_kwargs["top_p"] = float(opts["top_p"])
+    if opts.get("extra_body"):
+        req_kwargs["extra_body"] = dict(opts["extra_body"])
+
+    try:
+        response = client.chat.completions.create(**req_kwargs)
+    except Exception as exc:
+        msg = str(exc).lower()
+        is_local = any(tok in clean_base.lower() for tok in ("localhost", "127.0.0.1", "11434"))
+        if is_local:
+            if any(tok in msg for tok in ("connect", "refused", "10061", "newconnectionerror")):
+                raise RuntimeError(
+                    f"Không kết nối được tới Ollama tại {clean_base}. Vui lòng khởi động Ollama trước khi dịch."
+                ) from exc
+            if getattr(exc, "status_code", None) == 404 or "not found" in msg or " 404" in msg:
+                raise RuntimeError(
+                    f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
+                ) from exc
+        raise
+
     choices = getattr(response, "choices", None) or []
     if not choices or not choices[0].message or not choices[0].message.content:
         raise RuntimeError("Mô hình OpenAI-compatible trả về nội dung rỗng.")
     return choices[0].message.content
+
+
+def _approx_token_count(text: str) -> int:
+    if not text:
+        return 0
+    cjk = len(_CJK_LANG_RE.findall(text))
+    non_cjk = max(0, len(text) - cjk)
+    return max(1, int(math.ceil(cjk * 1.1 + non_cjk / 3.2)))
+
+
+def _compute_ollama_limits(
+    system_prompt: Optional[str],
+    user_prompt: str,
+    source_chunk: str,
+    source_lang: str,
+    base_num_ctx: int,
+    is_title: bool = False,
+) -> tuple[int, int]:
+    """Compute balanced (num_ctx, num_predict) for local Ollama CPU and GPU setups."""
+    if is_title:
+        num_predict = 128
+    elif source_lang == "zh":
+        num_predict = max(256, int(len(source_chunk) * 2.8) + 128)
+    else:
+        num_predict = max(256, int(len(source_chunk) * 0.55) + 160)
+
+    prompt_est = _approx_token_count(system_prompt or "") + _approx_token_count(user_prompt) + 64
+    needed_ctx = prompt_est + num_predict + 128
+    if needed_ctx <= base_num_ctx:
+        effective_num_ctx = base_num_ctx
+    else:
+        max_cap = max(base_num_ctx, 8192)
+        rounded = int(math.ceil(needed_ctx / 512.0) * 512)
+        effective_num_ctx = min(max_cap, rounded)
+        num_predict = min(num_predict, max(256, effective_num_ctx - prompt_est))
+    return effective_num_ctx, num_predict
+
+
+def _call_ollama_native(
+    *,
+    base_url: str,
+    model: str,
+    system_prompt: Optional[str],
+    user_prompt: str,
+    sampling_options: Optional[dict[str, Any]] = None,
+    source_chunk: str = "",
+    source_lang: str = "vi_convert",
+    is_title: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    on_token: Optional[Callable[[str], None]] = None,
+) -> str:
+    if stop_event and stop_event.is_set():
+        raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
+
+    chat_url = get_ollama_native_chat_url(base_url)
+    runtime_cfg = get_ollama_runtime_config()
+    total_timeout = float(runtime_cfg["timeout_seconds"])
+    stall_timeout = float(runtime_cfg["stall_timeout_seconds"])
+    base_num_ctx = int(runtime_cfg["num_ctx"])
+    keep_alive = runtime_cfg["keep_alive"]
+    num_threads = runtime_cfg["num_threads"]
+
+    effective_num_ctx, num_predict = _compute_ollama_limits(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        source_chunk=source_chunk,
+        source_lang=source_lang,
+        base_num_ctx=base_num_ctx,
+        is_title=is_title,
+    )
+
+    messages: list[dict[str, str]] = []
+    if system_prompt and system_prompt.strip():
+        messages.append({"role": "system", "content": system_prompt.strip()})
+    messages.append({"role": "user", "content": user_prompt})
+
+    opts = sampling_options or {}
+    ollama_options: dict[str, Any] = {
+        "temperature": float(opts.get("temperature", runtime_cfg["temperature"])),
+        "top_p": float(opts.get("top_p", runtime_cfg["top_p"])),
+        "top_k": int(opts.get("top_k", runtime_cfg["top_k"])),
+        "num_ctx": effective_num_ctx,
+        "num_predict": num_predict,
+    }
+    extra_body = opts.get("extra_body") or {}
+    repeat_penalty = opts.get("repeat_penalty", extra_body.get("repeat_penalty", runtime_cfg["repeat_penalty"]))
+    if repeat_penalty is not None:
+        ollama_options["repeat_penalty"] = float(repeat_penalty)
+    seed = opts.get("seed", runtime_cfg["seed"])
+    if seed is not None and int(seed) >= 0:
+        ollama_options["seed"] = int(seed)
+    if num_threads is not None:
+        ollama_options["num_thread"] = int(num_threads)
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "keep_alive": keep_alive,
+        "options": ollama_options,
+    }
+
+    client = httpx.Client(
+        timeout=httpx.Timeout(connect=10.0, read=stall_timeout, write=30.0, pool=10.0)
+    )
+    done_event = threading.Event()
+    watcher_thread: Optional[threading.Thread] = None
+
+    if stop_event is not None:
+        def _watch_stop() -> None:
+            while not done_event.is_set():
+                if stop_event.wait(0.15):
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    return
+
+        watcher_thread = threading.Thread(
+            target=_watch_stop,
+            name="ollama-stop-watcher",
+            daemon=True,
+        )
+        watcher_thread.start()
+
+    parts: list[str] = []
+    try:
+        with client.stream("POST", chat_url, json=payload) as resp:
+            if resp.status_code == 404:
+                resp.read()
+                raise RuntimeError(
+                    f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
+                )
+            if resp.status_code >= 400:
+                err_body = resp.read().decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Lỗi Ollama ({resp.status_code}): {err_body}")
+
+            deadline = time.monotonic() + total_timeout
+            for raw_line in resp.iter_lines():
+                if stop_event and stop_event.is_set():
+                    raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
+                if time.monotonic() > deadline:
+                    raise OllamaTimeoutError(
+                        f"Ollama mất quá nhiều thời gian cho '{model}' (vượt giới hạn {int(total_timeout)}s mỗi đoạn; "
+                        f"chờ token tối đa {int(stall_timeout)}s). Hãy thử giảm độ dài đoạn, dùng mô hình nhẹ hơn, "
+                        f"hoặc tăng OLLAMA_TIMEOUT_SECONDS trong .env."
+                    )
+                if not raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+
+                if obj.get("error"):
+                    err_msg = str(obj["error"])
+                    if "not found" in err_msg.lower():
+                        raise RuntimeError(
+                            f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
+                        )
+                    raise RuntimeError(f"Lỗi Ollama: {err_msg}")
+
+                msg_obj = obj.get("message") or {}
+                delta = msg_obj.get("content") or ""
+                if delta:
+                    parts.append(delta)
+                    if on_token:
+                        on_token(delta)
+
+                if obj.get("done"):
+                    break
+    except InterruptedError:
+        raise
+    except OllamaTimeoutError:
+        raise
+    except httpx.ConnectError as exc:
+        if stop_event and stop_event.is_set():
+            raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.") from exc
+        raise RuntimeError(
+            f"Không kết nối được tới Ollama tại {base_url}. Vui lòng khởi động Ollama trước khi dịch."
+        ) from exc
+    except httpx.TimeoutException as exc:
+        if stop_event and stop_event.is_set():
+            raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.") from exc
+        raise OllamaTimeoutError(
+            f"Ollama mất quá nhiều thời gian cho '{model}' (vượt giới hạn {int(total_timeout)}s mỗi đoạn / "
+            f"{int(stall_timeout)}s không có token mới). Nếu dùng CPU hãy chọn mô hình nhẹ hơn hoặc tăng OLLAMA_TIMEOUT_SECONDS trong .env."
+        ) from exc
+    except Exception as exc:
+        if stop_event and stop_event.is_set():
+            raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.") from exc
+        raise
+    finally:
+        done_event.set()
+        try:
+            client.close()
+        except Exception:
+            pass
+        if watcher_thread is not None:
+            watcher_thread.join(timeout=0.5)
+
+    if stop_event and stop_event.is_set():
+        raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
+
+    content = "".join(parts)
+    if not content:
+        raise RuntimeError("Mô hình Ollama trả về nội dung rỗng.")
+    return content
 
 
 def translate_chunk_with_retry(
@@ -444,85 +618,225 @@ def translate_chunk_with_retry(
     source_lang: str = "vi_convert",
     custom_notes: str = "",
     previous_tail: str = "",
+    prompt_profile: str = "literary_llm",
+    sampling_options: Optional[dict[str, Any]] = None,
     stop_event: Optional[threading.Event] = None,
     on_retry: Optional[Callable[[int, int, float, str], None]] = None,
+    on_token: Optional[Callable[[str], None]] = None,
+    on_attempt_start: Optional[Callable[[int], None]] = None,
+    include_title: bool = True,
+    include_glossary: Optional[bool] = None,
+    _allow_split_recovery: bool = True,
 ) -> TranslationChunkResult:
     if not api_key.strip() and not base_url.strip():
         raise ValueError("Chưa cung cấp API Key cho mô hình AI.")
 
-    system_prompt = _build_system_prompt(
+    profile = get_prompt_profile(prompt_profile)
+    eff_glossary = profile.supports_glossary if include_glossary is None else (bool(include_glossary) and profile.supports_glossary)
+    eff_footnotes = bool(include_footnotes) and profile.supports_footnotes
+    glossary_text = _format_glossary(glossary, source_chunk=source_chunk) if eff_glossary else ""
+    prompt_payload = profile.build_chunk_prompt(
         genre=genre,
-        include_footnotes=include_footnotes,
+        include_footnotes=eff_footnotes,
+        title=title,
+        source_chunk=source_chunk,
+        glossary_text=glossary_text,
         source_lang=source_lang,
+        custom_notes=custom_notes,
+        previous_tail=previous_tail,
+        include_title=include_title,
+        include_glossary=eff_glossary,
     )
-    glossary_text = _format_glossary(glossary, source_chunk=source_chunk)
+    is_local_ollama = provider != "gemini" and is_local_ollama_url(base_url)
+    is_plain_text_stream = (profile.name in {"hunyuan_mt", "compact_local_llm"}) or (
+        not include_title and not eff_footnotes and not eff_glossary
+    )
+    stream_token_cb = on_token if (on_token and is_plain_text_stream) else None
 
-    notes_section = ""
-    if (custom_notes or "").strip():
-        notes_section = (
-            "QUY TẮC TÊN NHÂN VẬT & GHI CHÚ BẮT BUỘC TỪ NGƯỜI DÙNG "
-            "(ƯU TIÊN CAO NHẤT — TUYỆT ĐỐI KHÔNG ĐƯỢC DỊCH KHÁC):\n"
-            f"{custom_notes.strip()}\n\n"
+    def _run_once(attempt: int) -> TranslationChunkResult:
+        if on_attempt_start:
+            on_attempt_start(attempt)
+        attempt_sampling = sampling_options
+        if attempt > 0 and is_local_ollama:
+            attempt_sampling = dict(sampling_options or {})
+            base_seed = attempt_sampling.get("seed")
+            if base_seed is None:
+                base_seed = get_ollama_runtime_config().get("seed")
+            if base_seed is not None and int(base_seed) >= 0:
+                attempt_sampling["seed"] = int(base_seed) + attempt
+
+        raw = _invoke_llm(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            system_prompt=prompt_payload.system_prompt,
+            user_prompt=prompt_payload.user_prompt,
+            sampling_options=attempt_sampling,
+            source_chunk=source_chunk,
+            source_lang=source_lang,
+            is_title=False,
+            stop_event=stop_event,
+            on_token=stream_token_cb,
+        )
+        parsed = profile.parse_chunk_response(
+            raw,
+            fallback_title=title,
+            include_footnotes=include_footnotes,
+        )
+        invalid_reason = validate_chunk_translation(
+            source_chunk,
+            parsed.translated_text,
+            source_lang=source_lang,
+        )
+        if invalid_reason:
+            raise RuntimeError(f"Bản dịch không hợp lệ: {invalid_reason}")
+        return TranslationChunkResult(
+            translated_title=parsed.translated_title,
+            translated_text=parsed.translated_text,
+            footnotes_text=parsed.footnotes_text,
+            glossary_updates=parsed.glossary_updates,
+            retries_used=attempt,
         )
 
-    tail_section = ""
-    if previous_tail.strip():
-        tail_section = f"\nNgữ cảnh đoạn liền trước (chỉ để nối mạch văn và xưng hô, KHÔNG dịch lại):\n{previous_tail.strip()}\n"
+    effective_max_retries = 1 if is_local_ollama else MAX_RETRIES
+    try:
+        return _execute_with_retry(
+            _run_once,
+            max_retries=effective_max_retries,
+            stop_event=stop_event,
+            on_retry=on_retry,
+        )
+    except RuntimeError as exc:
+        src_stripped = (source_chunk or "").strip()
+        if _allow_split_recovery and "Bản dịch quá ngắn" in str(exc) and len(src_stripped) >= 240:
+            half_max = max(160, len(src_stripped) // 2)
+            sub_parts = split_long_chapter_for_llm(src_stripped, max_chars=half_max)
+            if len(sub_parts) >= 2:
+                if on_attempt_start:
+                    on_attempt_start(1)
+                sub_texts: list[str] = []
+                sub_footnotes: list[str] = []
+                sub_glossary = glossary
+                acc_updates: dict[str, dict[str, str]] = {"characters": {}, "terms": {}}
+                sub_prev_tail = previous_tail
+                sub_title = title
+                total_retries = 1
+                for sub_idx, sub_part in enumerate(sub_parts):
+                    if sub_idx > 0 and stream_token_cb:
+                        stream_token_cb("\n\n")
+                    sub_res = translate_chunk_with_retry(
+                        provider=provider,
+                        model=model,
+                        base_url=base_url,
+                        api_key=api_key,
+                        genre=genre,
+                        include_footnotes=eff_footnotes,
+                        title=title,
+                        source_chunk=sub_part,
+                        glossary=sub_glossary,
+                        source_lang=source_lang,
+                        custom_notes=custom_notes,
+                        previous_tail=sub_prev_tail,
+                        prompt_profile=prompt_profile,
+                        sampling_options=sampling_options,
+                        stop_event=stop_event,
+                        on_retry=on_retry,
+                        on_token=on_token,
+                        on_attempt_start=None,
+                        include_title=(include_title and sub_idx == 0),
+                        include_glossary=(eff_glossary and sub_idx < len(sub_parts) - 1),
+                        _allow_split_recovery=False,
+                    )
+                    if sub_idx == 0 and sub_res.translated_title:
+                        sub_title = sub_res.translated_title
+                    sub_texts.append(sub_res.translated_text.strip())
+                    if eff_footnotes and sub_res.footnotes_text.strip():
+                        sub_footnotes.append(sub_res.footnotes_text.strip())
+                    if profile.supports_glossary:
+                        sub_glossary = merge_glossary(sub_glossary, sub_res.glossary_updates)
+                        acc_updates = merge_glossary(acc_updates, sub_res.glossary_updates)
+                    sub_prev_tail = sub_res.translated_text[-300:]
+                    total_retries += sub_res.retries_used
+                return TranslationChunkResult(
+                    translated_title=sub_title,
+                    translated_text="\n\n".join(p for p in sub_texts if p),
+                    footnotes_text="\n".join(f for f in sub_footnotes if f),
+                    glossary_updates=acc_updates,
+                    retries_used=total_retries,
+                )
+        raise
 
-    source_label = {
-        "zh": "Văn bản tiếng Trung cần dịch",
-        "en": "Văn bản tiếng Anh cần dịch",
-    }.get(source_lang, "Văn bản convert cần dịch")
 
-    user_prompt = (
-        f"{notes_section}"
-        f"Bảng nhân vật & thuật ngữ cần giữ nhất quán:\n{glossary_text}\n"
-        f"{tail_section}\n"
-        f"Tiêu đề phần/chương hiện tại: {title}\n\n"
-        f"{source_label}:\n{source_chunk}"
+def _invoke_llm(
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    system_prompt: Optional[str],
+    user_prompt: str,
+    sampling_options: Optional[dict[str, Any]] = None,
+    source_chunk: str = "",
+    source_lang: str = "vi_convert",
+    is_title: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    on_token: Optional[Callable[[str], None]] = None,
+) -> str:
+    clean_base = base_url.strip()
+    if provider == "gemini":
+        return _call_gemini(
+            api_key=api_key.strip(),
+            model=model.strip(),
+            system_prompt=system_prompt or "",
+            user_prompt=user_prompt,
+        )
+    if is_local_ollama_url(clean_base):
+        return _call_ollama_native(
+            base_url=clean_base,
+            model=model.strip(),
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            sampling_options=sampling_options,
+            source_chunk=source_chunk,
+            source_lang=source_lang,
+            is_title=is_title,
+            stop_event=stop_event,
+            on_token=on_token,
+        )
+    return _call_openai_compatible(
+        api_key=api_key.strip(),
+        base_url=clean_base,
+        model=model.strip(),
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        sampling_options=sampling_options,
     )
 
+
+def _execute_with_retry(
+    fn: Callable[[int], Any],
+    *,
+    max_retries: int = MAX_RETRIES,
+    stop_event: Optional[threading.Event] = None,
+    on_retry: Optional[Callable[[int, int, float, str], None]] = None,
+) -> Any:
     last_error: Optional[Exception] = None
-    for attempt in range(MAX_RETRIES + 1):
+    for attempt in range(max_retries + 1):
         if stop_event and stop_event.is_set():
             raise InterruptedError("Đã tạm dừng theo yêu cầu.")
         try:
-            if provider == "gemini":
-                raw = _call_gemini(
-                    api_key=api_key.strip(),
-                    model=model.strip(),
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                )
-            else:
-                raw = _call_openai_compatible(
-                    api_key=api_key.strip(),
-                    base_url=base_url.strip(),
-                    model=model.strip(),
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                )
-            result = _parse_llm_response(raw, title, include_footnotes)
-            invalid_reason = validate_chunk_translation(
-                source_chunk,
-                result.translated_text,
-                source_lang=source_lang,
-            )
-            if invalid_reason:
-                raise RuntimeError(f"Bản dịch không hợp lệ: {invalid_reason}")
-            result.retries_used = attempt
-            return result
-
+            return fn(attempt)
         except InterruptedError:
             raise
         except Exception as exc:
             last_error = exc
-            if _is_non_retryable_error(exc) or attempt >= MAX_RETRIES:
+            if _is_non_retryable_error(exc) or attempt >= max_retries:
                 raise RuntimeError(f"Lỗi gọi API ({type(exc).__name__}): {exc}") from exc
 
             delay = min(45.0, (2.0 ** (attempt + 1)) + random.uniform(0.2, 1.2))
             if on_retry:
-                on_retry(attempt + 1, MAX_RETRIES, delay, str(exc))
+                on_retry(attempt + 1, max_retries, delay, str(exc))
 
             # Interruptible sleep so pause responds immediately
             slept = 0.0
@@ -533,7 +847,92 @@ def translate_chunk_with_retry(
                 time.sleep(step)
                 slept += step
 
-    raise RuntimeError(f"Thất bại sau {MAX_RETRIES} lần thử lại: {last_error}")
+    raise RuntimeError(f"Thất bại sau {max_retries} lần thử lại: {last_error}")
+
+
+def translate_book_metadata(
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    title: str,
+    author: str = "",
+    source_lang: str = "vi_convert",
+    genre: str = "auto",
+    custom_notes: str = "",
+    prompt_profile: str = "literary_llm",
+    sampling_options: Optional[dict[str, Any]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> tuple[str, str]:
+    """Translate/normalize the novel's title and author into smooth Vietnamese."""
+    clean_title = (title or "").strip()
+    clean_author = (author or "").strip()
+    if (not clean_title or clean_title in {"(anonymous)", "Truyện đã dịch"}) and not clean_author:
+        return clean_title, clean_author
+    if not api_key.strip() and not base_url.strip():
+        raise ValueError("Chưa cung cấp API Key cho mô hình AI.")
+
+    profile = get_prompt_profile(prompt_profile)
+    prompt_payload = profile.build_title_prompt(
+        title=clean_title,
+        author=clean_author,
+        source_lang=source_lang,
+        genre=genre,
+        custom_notes=custom_notes,
+    )
+
+    def _run_meta(_attempt: int) -> tuple[str, str]:
+        raw = _invoke_llm(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            system_prompt=prompt_payload.system_prompt,
+            user_prompt=prompt_payload.user_prompt,
+            sampling_options=sampling_options,
+            source_chunk=clean_title,
+            source_lang=source_lang,
+            is_title=True,
+            stop_event=stop_event,
+        )
+        tr_title, tr_author = profile.parse_title_response(
+            raw,
+            fallback_title=clean_title,
+            fallback_author=clean_author,
+        )
+        if profile.needs_separate_chapter_title_call and clean_author and _CJK_LANG_RE.search(clean_author):
+            author_payload = profile.build_title_prompt(
+                title=clean_author,
+                author="",
+                source_lang=source_lang,
+                genre=genre,
+                custom_notes=custom_notes,
+            )
+            raw_author = _invoke_llm(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                system_prompt=author_payload.system_prompt,
+                user_prompt=author_payload.user_prompt,
+                sampling_options=sampling_options,
+                source_chunk=clean_author,
+                source_lang=source_lang,
+                is_title=True,
+                stop_event=stop_event,
+            )
+            tr_author, _ = profile.parse_title_response(
+                raw_author,
+                fallback_title=clean_author,
+                fallback_author="",
+            )
+        if source_lang == "zh" and _CJK_LANG_RE.search(tr_title):
+            raise RuntimeError("Tên truyện tiếng Trung chưa được dịch hết sang tiếng Việt.")
+        return tr_title.strip() or clean_title, (tr_author.strip() or clean_author)
+
+    meta_retries = 1 if (provider != "gemini" and is_local_ollama_url(base_url)) else 2
+    return _execute_with_retry(_run_meta, max_retries=meta_retries, stop_event=stop_event)
 
 
 def translate_text(
@@ -547,6 +946,11 @@ def translate_text(
     genre: str = "auto",
     include_footnotes: bool = True,
     custom_notes: str = "",
+    prompt_profile: str = "literary_llm",
+    sampling_options: Optional[dict[str, Any]] = None,
+    model_spec: Optional[dict[str, Any]] = None,
+    stop_event: Optional[threading.Event] = None,
+    on_event: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
     """Translate an arbitrary text snippet or chapter directly, chunking internally if needed."""
     clean = (text or "").strip()
@@ -554,38 +958,92 @@ def translate_text(
         raise ValueError("Vui lòng nhập đoạn văn bản cần dịch.")
 
     effective_lang = detect_source_language([clean]) if source_lang == "auto" else source_lang
-    max_chars = get_max_chunk_chars(effective_lang)
+    max_chars = get_max_chunk_chars(effective_lang, model_spec)
     chunks = split_long_chapter_for_llm(clean, max_chars=max_chars)
     if not chunks:
         raise ValueError("Vui lòng nhập đoạn văn bản cần dịch.")
 
+    profile = get_prompt_profile(prompt_profile)
+    eff_footnotes = include_footnotes and profile.supports_footnotes
     glossary: dict[str, Any] = {"characters": {}, "terms": {}}
     translated_parts: list[str] = []
     footnote_parts: list[str] = []
     previous_tail = ""
     total_chunks = len(chunks)
 
+    if on_event:
+        on_event({
+            "type": "start",
+            "detected_source_lang": effective_lang,
+            "total_chunks": total_chunks,
+        })
+
     for idx, sub in enumerate(chunks, start=1):
+        if stop_event and stop_event.is_set():
+            raise InterruptedError("Đã hủy yêu cầu dịch.")
+        if on_event:
+            on_event({
+                "type": "chunk_start",
+                "chunk_index": idx,
+                "total_chunks": total_chunks,
+            })
+
+        def _on_attempt_start(attempt: int) -> None:
+            if attempt > 0 and on_event:
+                on_event({
+                    "type": "chunk_reset",
+                    "chunk_index": idx,
+                    "total_chunks": total_chunks,
+                    "attempt": attempt,
+                })
+
+        def _on_token(tok: str) -> None:
+            if on_event:
+                on_event({
+                    "type": "delta",
+                    "chunk_index": idx,
+                    "text": tok,
+                })
+
         chunk_title = "Văn bản" if total_chunks == 1 else f"Văn bản (đoạn {idx}/{total_chunks})"
+        need_glossary_for_chunk = profile.supports_glossary and total_chunks > 1 and idx < total_chunks
         res = translate_chunk_with_retry(
             provider=provider,
             model=model,
             base_url=base_url,
             api_key=api_key,
             genre=genre,
-            include_footnotes=include_footnotes,
+            include_footnotes=eff_footnotes,
             title=chunk_title,
             source_chunk=sub,
             glossary=glossary,
             source_lang=effective_lang,
             custom_notes=custom_notes,
             previous_tail=previous_tail,
+            prompt_profile=prompt_profile,
+            sampling_options=sampling_options,
+            stop_event=stop_event,
+            on_token=_on_token if on_event else None,
+            on_attempt_start=_on_attempt_start if on_event else None,
+            include_title=False,
+            include_glossary=need_glossary_for_chunk,
         )
-        glossary = merge_glossary(glossary, res.glossary_updates)
+        if profile.supports_glossary:
+            glossary = merge_glossary(glossary, res.glossary_updates)
         translated_parts.append(res.translated_text)
-        if include_footnotes and res.footnotes_text.strip():
+        if eff_footnotes and res.footnotes_text.strip():
             footnote_parts.append(res.footnotes_text.strip())
-        previous_tail = res.translated_text[-600:]
+        previous_tail = res.translated_text[-300:]
+
+        if on_event:
+            on_event({
+                "type": "chunk_done",
+                "chunk_index": idx,
+                "total_chunks": total_chunks,
+                "chunk_text": res.translated_text,
+                "translated_text": "\n\n".join(translated_parts),
+                "footnotes_text": "\n".join(footnote_parts),
+            })
 
     return {
         "translated_text": "\n\n".join(translated_parts),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -202,7 +203,10 @@ class PipelineTests(unittest.TestCase):
                 retries_used=0,
             )
 
-        with patch("app.worker.translate_chunk_with_retry", side_effect=_fake_translate):
+        with (
+            patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
+            patch("app.worker.translate_chunk_with_retry", side_effect=_fake_translate),
+        ):
             r_start = client.post(
                 f"/api/jobs/{job_id}/start",
                 json={
@@ -273,9 +277,12 @@ class PipelineTests(unittest.TestCase):
                 job_id = r_ins.json()["job_id"]
 
                 # First run fails with 402 error
-                with patch(
-                    "app.worker.translate_chunk_with_retry",
-                    side_effect=RuntimeError("Lỗi gọi API (ClientError): 402 RESOURCE_EXHAUSTED"),
+                with (
+                    patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
+                    patch(
+                        "app.worker.translate_chunk_with_retry",
+                        side_effect=RuntimeError("Lỗi gọi API (ClientError): 402 RESOURCE_EXHAUSTED"),
+                    ),
                 ):
                     r_fail_start = client.post(
                         f"/api/jobs/{job_id}/start",
@@ -310,7 +317,10 @@ class PipelineTests(unittest.TestCase):
                         retries_used=0,
                     )
 
-                with patch("app.worker.translate_chunk_with_retry", side_effect=_ok_translate):
+                with (
+                    patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
+                    patch("app.worker.translate_chunk_with_retry", side_effect=_ok_translate),
+                ):
                     r_ok_start = client.post(
                         f"/api/jobs/{job_id}/start",
                         json={"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "fake-key", "target_units": 2},
@@ -435,7 +445,10 @@ class PipelineTests(unittest.TestCase):
                     retries_used=0,
                 )
 
-            with patch("app.worker.translate_chunk_with_retry", side_effect=_translate_and_pause):
+            with (
+                patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
+                patch("app.worker.translate_chunk_with_retry", side_effect=_translate_and_pause),
+            ):
                 temp_worker.start_job("part1", "fake-key")
                 self.assertTrue(chunk1_done.wait(timeout=3.0))
                 self.assertTrue(temp_worker.pause_job("part1"))
@@ -563,7 +576,10 @@ class PipelineTests(unittest.TestCase):
                         retries_used=0,
                     )
 
-                with patch("app.worker.translate_chunk_with_retry", side_effect=_fill_gap_translate):
+                with (
+                    patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
+                    patch("app.worker.translate_chunk_with_retry", side_effect=_fill_gap_translate),
+                ):
                     r_start = client.post(
                         f"/api/jobs/{job_id}/start",
                         json={"provider": "gemini", "model": "gemini-2.5-flash", "api_key": "fake-key", "target_units": 5},
@@ -620,6 +636,7 @@ class PipelineTests(unittest.TestCase):
                 patch("app.main.worker_manager", temp_worker),
                 patch("app.main.get_env_ai_config", return_value=("openai_compatible", "custom-model", "http://localhost:11434/v1")),
                 patch("app.main.get_env_api_key", return_value="backend-secret-key"),
+                patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
                 patch("app.worker.translate_chunk_with_retry", side_effect=_fake_translate),
             ):
                 r_ins = client.post(
@@ -891,6 +908,14 @@ class PipelineTests(unittest.TestCase):
                 source_lang="zh",
             )
         )
+        zh_spaced = ("　　「喂……12345」\n\n" + "少年看着眼前的光幕微微皱眉。\n\n") * 8
+        self.assertIsNone(
+            validate_chunk_translation(
+                zh_spaced,
+                ("«Này... 12345»\nThiếu niên nhìn màn sáng trước mắt khẽ nhíu mày.\n") * 4,
+                source_lang="zh",
+            )
+        )
         self.assertIsNone(
             validate_chunk_translation(
                 "Evelyn walked quietly down the corridor. " * 15,
@@ -929,6 +954,7 @@ class PipelineTests(unittest.TestCase):
                 patch("app.main.storage", temp_storage),
                 patch("app.main.worker_manager", temp_worker),
                 patch("app.main.get_env_api_key", return_value="fake-key"),
+                patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
                 patch("app.worker.translate_chunk_with_retry", side_effect=_fake_translate),
             ):
                 r_def = client.get("/api/defaults")
@@ -1066,7 +1092,7 @@ class PipelineTests(unittest.TestCase):
         # Served HTML contains both tabs and text translation controls
         html_res = client.get("/")
         self.assertEqual(html_res.status_code, 200)
-        for token in ("tabBtnFile", "tabBtnText", "textSourceInput", "textLiveCounter", "textCopyBtn", "textDownloadBtn"):
+        for token in ("tabBtnFile", "tabBtnText", "textSourceInput", "textLiveCounter", "textCopyBtn", "textDownloadBtn", "elapsedTime", "textElapsedTime"):
             self.assertIn(token, html_res.text)
 
         # Empty text rejected
@@ -1128,6 +1154,8 @@ class PipelineTests(unittest.TestCase):
             body = res.json()
             self.assertEqual(body["detected_source_lang"], "zh")
             self.assertGreaterEqual(body["chunks_used"], 2)
+            self.assertIsInstance(body["elapsed_seconds"], (int, float))
+            self.assertGreaterEqual(body["elapsed_seconds"], 0)
             self.assertIn("Bản dịch đoạn 1", body["translated_text"])
             self.assertIn("Bản dịch đoạn 2", body["translated_text"])
             self.assertIn("Thuật ngữ 1", body["footnotes_text"])
@@ -1241,6 +1269,876 @@ class PipelineTests(unittest.TestCase):
                     t.join(timeout=2.0)
             del temp_worker, temp_storage
             gc.collect()
+
+    def test_book_title_and_author_translation_and_reset(self):
+        import gc
+        import time
+        from urllib.parse import unquote
+        from app.models import ParsedDocument
+        from app.splitter import split_novel
+        from app.translator import translate_book_metadata
+
+        # 1. Direct unit test of translate_book_metadata (including zh CJK validation)
+        with patch(
+            "app.translator._call_gemini",
+            side_effect=[
+                "<BOOK_TITLE>Quỷ Bí Chi Chủ</BOOK_TITLE>\n<AUTHOR>Ái Tiềm Thủy Đích Ô Tặc</AUTHOR>",
+                "<BOOK_TITLE>Chúa Tể Những Chiếc Nhẫn</BOOK_TITLE>\n<AUTHOR>J.R.R. Tolkien</AUTHOR>",
+            ],
+        ):
+            t_zh, a_zh = translate_book_metadata(
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                base_url="",
+                api_key="fake-key",
+                title="诡秘之主",
+                author="爱潜水的乌贼",
+                source_lang="zh",
+                genre="huyen_huyen",
+            )
+            self.assertEqual(t_zh, "Quỷ Bí Chi Chủ")
+            self.assertEqual(a_zh, "Ái Tiềm Thủy Đích Ô Tặc")
+
+            t_en, a_en = translate_book_metadata(
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                base_url="",
+                api_key="fake-key",
+                title="The Lord of the Rings",
+                author="J.R.R. Tolkien",
+                source_lang="en",
+                genre="fantasy",
+            )
+            self.assertEqual(t_en, "Chúa Tể Những Chiếc Nhẫn")
+            self.assertEqual(a_en, "J.R.R. Tolkien")
+
+        # 2. End-to-end worker flow: book title & author translated once, used in exports/history, restored on reset
+        client = TestClient(app)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            temp_storage = JobStorage(db_path=Path(tmp) / "book_title.db")
+            temp_worker = TranslationWorkerManager(temp_storage)
+
+            doc = ParsedDocument(
+                title="诡秘之主",
+                author="爱潜水的乌贼",
+                toc_chapters=[],
+                full_text=(
+                    "第一章 绯红\n\n"
+                    + ("克莱恩睁开眼睛，看着房间里朦胧的绯红月光。" * 8)
+                    + "\n\n第二章 情况\n\n"
+                    + ("周明瑞摸了摸额头，感到一阵剧烈的头痛。" * 8)
+                ),
+                source_format="epub",
+            )
+            split_res = split_novel(doc, max_chunk_chars=5000)
+            temp_storage.create_job(
+                job_id="zhbook1",
+                filename="guimi.epub",
+                parsed=doc,
+                split_result=split_res,
+                target_units=1,
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                base_url="",
+                genre="huyen_huyen",
+                include_footnotes=False,
+                source_lang="zh",
+            )
+
+            meta_calls = []
+
+            def _fake_meta(**kwargs):
+                meta_calls.append(kwargs["title"])
+                return "Quỷ Bí Chi Chủ", "Ái Tiềm Thủy Đích Ô Tặc"
+
+            def _fake_chunk(**kwargs):
+                return TranslationChunkResult(
+                    translated_title="Chương 1: Phi Hồng" if "第一章" in kwargs["title"] else "Chương 2: Tình Huống",
+                    translated_text="Klein mở mắt nhìn ánh trăng đỏ thẫm ngoài cửa sổ. " * 12,
+                    footnotes_text="",
+                    glossary_updates={"characters": {}, "terms": {}},
+                    retries_used=0,
+                )
+
+            with (
+                patch("app.main.storage", temp_storage),
+                patch("app.main.worker_manager", temp_worker),
+                patch("app.main.get_env_ai_config", return_value=("gemini", "gemini-3.5-flash-lite", "")),
+                patch("app.main.get_env_api_key", return_value="fake-key"),
+                patch("app.worker.translate_book_metadata", side_effect=_fake_meta),
+                patch("app.worker.translate_chunk_with_retry", side_effect=_fake_chunk),
+            ):
+                r1 = client.post(
+                    "/api/jobs/zhbook1/start",
+                    json={"source_lang": "zh", "genre": "huyen_huyen", "include_footnotes": False, "target_units": 1},
+                )
+                self.assertEqual(r1.status_code, 200)
+                for _ in range(40):
+                    st = client.get("/api/jobs/zhbook1").json()
+                    if st["job"]["status"] in {"completed", "failed"}:
+                        break
+                    time.sleep(0.05)
+
+                st = client.get("/api/jobs/zhbook1").json()
+                self.assertEqual(st["job"]["status"], "completed")
+                self.assertEqual(st["job"]["title"], "Quỷ Bí Chi Chủ")
+                self.assertEqual(st["job"]["original_title"], "诡秘之主")
+                self.assertEqual(st["job"]["author"], "Ái Tiềm Thủy Đích Ô Tặc")
+                self.assertTrue(st["job"]["title_translated"])
+                self.assertEqual(len(meta_calls), 1)
+
+                # Recent list and exported TXT use the translated book title
+                history = client.get("/api/jobs").json()["jobs"]
+                self.assertEqual(history[0]["title"], "Quỷ Bí Chi Chủ")
+                exp = client.get("/api/jobs/zhbook1/export/txt")
+                self.assertEqual(exp.status_code, 200)
+                self.assertIn("Quỷ Bí Chi Chủ", exp.text)
+                self.assertIn("Ái Tiềm Thủy Đích Ô Tặc", exp.text)
+                self.assertIn("Quỷ Bí Chi Chủ.txt", unquote(exp.headers.get("content-disposition", "")))
+
+                # Resuming target_units=2 must NOT re-translate metadata since title_translated=True
+                r2 = client.post(
+                    "/api/jobs/zhbook1/start",
+                    json={"source_lang": "zh", "genre": "huyen_huyen", "include_footnotes": False, "target_units": 2},
+                )
+                self.assertEqual(r2.status_code, 200)
+                for _ in range(40):
+                    st2 = client.get("/api/jobs/zhbook1").json()
+                    if st2["job"]["completed_units"] == 2 and st2["job"]["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(meta_calls), 1)
+
+                # Reset restores original_title & title_translated=False so next run re-translates it
+                client.post("/api/jobs/zhbook1/reset")
+                after_reset = temp_storage.get_job("zhbook1")
+                self.assertEqual(after_reset["title"], "诡秘之主")
+                self.assertFalse(after_reset["title_translated"])
+
+                for t in list(temp_worker._threads.values()):
+                    t.join(timeout=2.0)
+            del temp_worker, temp_storage
+            gc.collect()
+
+    def test_model_presets_and_prompt_profiles_scalability(self):
+        import gc
+        import time
+        from types import SimpleNamespace
+        from app.models import ParsedDocument
+        from app.prompt_profiles import (
+            CompactLocalLLMProfile,
+            HunyuanMTProfile,
+            LiteraryLLMProfile,
+            PromptProfile,
+            PromptPayload,
+            ParsedChunk,
+            get_prompt_profile,
+            parse_terminology_pairs,
+            register_prompt_profile,
+        )
+        from app.splitter import split_novel
+        from app.translator import _is_non_retryable_error, detect_source_language
+
+        # 0. Short Chinese & English snippets detect accurately (not misclassified as vi_convert)
+        self.assertEqual(detect_source_language(["隗辛看到這兩段信息訝異地挑起眉毛。"]), "zh")
+        self.assertEqual(detect_source_language(["Hello world!"]), "en")
+        self.assertEqual(
+            parse_terminology_pairs("隗辛 = Ngỗi Tân\n林风＝Lâm Phong\n叶青：Diệp Thanh\nnhân vật chính là Ngỗi Tân"),
+            [("隗辛", "Ngỗi Tân"), ("林风", "Lâm Phong"), ("叶青", "Diệp Thanh")],
+        )
+
+        # 1. Verify HunyuanMTProfile strict user-only templates + terminology filtering
+        hy_profile = HunyuanMTProfile()
+        notes = "林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)\n无关角色 = Nhân Vật Khác\nGiữ văn phong cổ trang"
+        p_zh_no_match = hy_profile.build_chunk_prompt(
+            genre="tien_hiep",
+            include_footnotes=True,
+            title="Ch1",
+            source_chunk="云雾缭绕着山谷。",
+            glossary_text="",
+            source_lang="zh",
+            custom_notes=notes,
+        )
+        self.assertIsNone(p_zh_no_match.system_prompt)
+        self.assertTrue(p_zh_no_match.user_prompt.startswith("将以下文本翻译为越南语"))
+        self.assertNotIn("参考下面的翻译", p_zh_no_match.user_prompt)
+
+        p_zh_match = hy_profile.build_chunk_prompt(
+            genre="tien_hiep",
+            include_footnotes=True,
+            title="Ch1",
+            source_chunk="林风缓缓走入山门。",
+            glossary_text="",
+            source_lang="zh",
+            custom_notes=notes,
+        )
+        self.assertIsNone(p_zh_match.system_prompt)
+        self.assertIn("参考下面的翻译：\n林风 翻译成 Lâm Phong\n将以下文本翻译为越南语", p_zh_match.user_prompt)
+        self.assertNotIn("无关角色", p_zh_match.user_prompt)
+        self.assertNotIn("Giữ văn phong", p_zh_match.user_prompt)
+
+        p_en = hy_profile.build_chunk_prompt(
+            genre="auto",
+            include_footnotes=False,
+            title="Ch1",
+            source_chunk="Arthur stepped into the courtyard.",
+            glossary_text="",
+            source_lang="en",
+        )
+        self.assertIsNone(p_en.system_prompt)
+        self.assertTrue(p_en.user_prompt.startswith("Translate the following segment into Vietnamese"))
+
+        # 2. Verify CompactLocalLLMProfile (gemma3:4b) & LiteraryLLMProfile + custom profile registration
+        compact_profile = CompactLocalLLMProfile()
+        p_compact = compact_profile.build_chunk_prompt(
+            genre="kiem_hiep",
+            include_footnotes=False,
+            title="Ch1",
+            source_chunk="Hắn đích thực là một vị cao nhân.",
+            glossary_text="",
+            source_lang="vi_convert",
+            custom_notes="nhân vật chính là Ngỗi Tân",
+        )
+        self.assertIsNotNone(p_compact.system_prompt)
+        self.assertLess(len(p_compact.system_prompt), 450)
+        self.assertNotIn("<TRANSLATION>", p_compact.system_prompt)
+        self.assertNotIn("<GLOSSARY_JSON>", p_compact.system_prompt)
+        self.assertIn("nhân vật chính là Ngỗi Tân", p_compact.user_prompt)
+
+        lit_profile = LiteraryLLMProfile()
+        parsed_qwen = lit_profile.parse_chunk_response(
+            "<think>internal reasoning</think>\n<TITLE>Chương 1</TITLE><TRANSLATION>Nội dung chuẩn.</TRANSLATION>",
+            fallback_title="Fallback",
+            include_footnotes=True,
+        )
+        self.assertEqual(parsed_qwen.translated_title, "Chương 1")
+        self.assertEqual(parsed_qwen.translated_text, "Nội dung chuẩn.")
+
+        class _DummyCustomProfile(PromptProfile):
+            name = "dummy_test_profile"
+
+            def build_chunk_prompt(self, **kwargs):
+                return PromptPayload(system_prompt=None, user_prompt=kwargs["source_chunk"])
+
+            def parse_chunk_response(self, raw, *, fallback_title, include_footnotes):
+                return ParsedChunk(fallback_title, raw, "", {"characters": {}, "terms": {}})
+
+            def build_title_prompt(self, **kwargs):
+                return PromptPayload(system_prompt=None, user_prompt=kwargs["title"])
+
+            def parse_title_response(self, raw, *, fallback_title, fallback_author):
+                return raw, fallback_author
+
+        register_prompt_profile(_DummyCustomProfile())
+        self.assertIsInstance(get_prompt_profile("dummy_test_profile"), _DummyCustomProfile)
+
+        # 3. API defaults & HTML UI expose models cleanly without leaking keys/URLs
+        client = TestClient(app)
+        defaults_res = client.get("/api/defaults")
+        self.assertEqual(defaults_res.status_code, 200)
+        models = defaults_res.json()["models"]
+        self.assertEqual([m["id"] for m in models], ["default", "gemma3_4b", "hy_mt_1_5", "hy_mt_1_5_7b"])
+        for m in models:
+            self.assertNotIn("base_url", m)
+            self.assertNotIn("api_key", m)
+        html_res = client.get("/")
+        self.assertIn("modelPresetSelect", html_res.text)
+        self.assertIn("textModelPresetSelect", html_res.text)
+        self.assertIn("fileNotesFormatWarning", html_res.text)
+        self.assertIn("textNotesFormatWarning", html_res.text)
+
+        # 4. Block vi_convert on hy_mt_1_5 while allowing gemma3_4b on vi_convert
+        blocked_text = client.post(
+            "/api/translate-text",
+            json={
+                "model_preset": "hy_mt_1_5",
+                "source_lang": "vi_convert",
+                "text": "Hắn đích thực là một vị cao nhân từ Trung Nguyên tới.",
+            },
+        )
+        self.assertEqual(blocked_text.status_code, 400)
+        self.assertIn("Gemma 3 4B", blocked_text.json()["detail"])
+
+        # 5. Gemma 3 4B & Hunyuan MT 1.5 (1.8B / 7B) use native Ollama /api/chat streaming with options & prompts
+        captured_calls = []
+
+        class _FakeStreamResponse:
+            def __init__(self, lines, status_code=200):
+                self._lines = lines
+                self.status_code = status_code
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self):
+                return b""
+
+            def iter_lines(self):
+                for line in self._lines:
+                    yield line
+
+        def _make_ndjson_lines(text):
+            mid = max(1, len(text) // 2)
+            chunks = [text[:mid], text[mid:]] if len(text) > 1 else [text]
+            lines = [
+                json.dumps({"message": {"role": "assistant", "content": part}, "done": False}, ensure_ascii=False)
+                for part in chunks
+                if part
+            ]
+            lines.append(json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}, ensure_ascii=False))
+            return lines
+
+        class _FakeHttpxClient:
+            def __init__(self, **kwargs):
+                self.timeout = kwargs.get("timeout")
+
+            def close(self):
+                pass
+
+            def stream(self, method, url, json=None, **kwargs):
+                body = json or {}
+                captured_calls.append({"method": method, "url": url, "timeout": self.timeout, **body})
+                model_name = body["model"]
+                user_msg = body["messages"][-1]["content"]
+                if "HY-MT" in model_name:
+                    if "林风缓缓" in user_msg:
+                        out = "Lâm Phong chậm rãi bước vào sơn môn. " * 6
+                    elif "隗辛看到" in user_msg:
+                        out = "Ngỗi Tân thấy hai đoạn tin tức này bèn kinh ngạc nhướng mày."
+                    else:
+                        out = "Thần Đạo Chí Tôn"
+                elif "gemma" in model_name.lower():
+                    out = "Bản dịch: " + ("Hắn quả thực là bậc cao nhân Trung Nguyên. " * 4)
+                else:
+                    out = (
+                        "<think>thinking...</think>"
+                        "<TITLE>Chương 1: Khởi Đầu</TITLE>"
+                        "<TRANSLATION>" + ("Hắn quả thực là bậc cao nhân Trung Nguyên. " * 6) + "</TRANSLATION>"
+                        "<FOOTNOTES></FOOTNOTES>"
+                        '<GLOSSARY_JSON>{"characters": {}, "terms": {}}</GLOSSARY_JSON>'
+                    )
+                return _FakeStreamResponse(_make_ndjson_lines(out))
+
+        with patch("app.translator.httpx.Client", _FakeHttpxClient):
+            gemma_res = client.post(
+                "/api/translate-text",
+                json={
+                    "model_preset": "gemma3_4b",
+                    "source_lang": "vi_convert",
+                    "text": "Hắn đích thực là một vị cao nhân từ Trung Nguyên tới.",
+                },
+            )
+            self.assertEqual(gemma_res.status_code, 200)
+            self.assertIn("Hắn quả thực", gemma_res.json()["translated_text"])
+            self.assertNotIn("Bản dịch:", gemma_res.json()["translated_text"])
+            gemma_call = captured_calls[-1]
+            self.assertEqual(gemma_call["url"], "http://localhost:11434/api/chat")
+            self.assertTrue(gemma_call["stream"])
+            self.assertEqual(gemma_call["keep_alive"], "10m")
+            self.assertEqual(gemma_call["model"], "gemma3:4b")
+            self.assertEqual(gemma_call["options"]["temperature"], 0.15)
+            self.assertEqual(gemma_call["options"]["top_p"], 0.6)
+            self.assertEqual(gemma_call["options"]["top_k"], 20)
+            self.assertEqual(gemma_call["options"]["repeat_penalty"], 1.08)
+            self.assertEqual(gemma_call["options"]["seed"], 42)
+            self.assertGreaterEqual(gemma_call["options"]["num_ctx"], 2048)
+            self.assertGreaterEqual(gemma_call["options"]["num_predict"], 256)
+            self.assertNotIn("num_thread", gemma_call["options"])
+            self.assertEqual(len(gemma_call["messages"]), 2)
+            self.assertNotIn("<GLOSSARY_JSON>", gemma_call["messages"][0]["content"])
+            self.assertLess(len(gemma_call["messages"][0]["content"]), 450)
+
+            with patch.dict(
+                os.environ,
+                {
+                    "OLLAMA_NUM_THREADS": "6",
+                    "OLLAMA_TEMPERATURE": "0.0",
+                    "OLLAMA_TOP_K": "10",
+                    "OLLAMA_SEED": "99",
+                },
+            ):
+                hy7b_res = client.post(
+                    "/api/translate-text",
+                    json={
+                        "model_preset": "hy_mt_1_5_7b",
+                        "source_lang": "zh",
+                        "text": "林风缓缓走入山门。",
+                        "custom_notes": "林风 = Lâm Phong (nam chính)",
+                    },
+                )
+            self.assertEqual(hy7b_res.status_code, 200)
+            self.assertIn("Lâm Phong", hy7b_res.json()["translated_text"])
+            hy7b_call = captured_calls[-1]
+            self.assertEqual(hy7b_call["model"], "demonbyron/HY-MT1.5-7B:latest")
+            self.assertEqual(len(hy7b_call["messages"]), 1)
+            self.assertEqual(hy7b_call["options"]["temperature"], 0.0)
+            self.assertEqual(hy7b_call["options"]["top_p"], 0.6)
+            self.assertEqual(hy7b_call["options"]["top_k"], 10)
+            self.assertEqual(hy7b_call["options"]["seed"], 99)
+            self.assertEqual(hy7b_call["options"]["num_thread"], 6)
+
+            with patch.dict(os.environ, {"OLLAMA_SEED": "-1"}):
+                hy_text_res = client.post(
+                    "/api/translate-text",
+                    json={
+                        "model_preset": "hy_mt_1_5",
+                        "source_lang": "zh",
+                        "text": "林风缓缓走入山门。",
+                        "custom_notes": "林风 = Lâm Phong (nam chính)",
+                    },
+                )
+            self.assertEqual(hy_text_res.status_code, 200)
+            self.assertIn("Lâm Phong", hy_text_res.json()["translated_text"])
+            hy_call = captured_calls[-1]
+            self.assertEqual(len(hy_call["messages"]), 1)
+            self.assertEqual(hy_call["messages"][0]["role"], "user")
+            self.assertIn("林风 翻译成 Lâm Phong", hy_call["messages"][0]["content"])
+            self.assertEqual(hy_call["options"]["temperature"], 0.15)
+            self.assertEqual(hy_call["options"]["top_p"], 0.6)
+            self.assertEqual(hy_call["options"]["repeat_penalty"], 1.08)
+            self.assertNotIn("seed", hy_call["options"])
+
+            # Short Chinese snippet with source_lang="auto" and Hunyuan terminology pair succeeds cleanly
+            short_zh_res = client.post(
+                "/api/translate-text",
+                json={
+                    "model_preset": "hy_mt_1_5",
+                    "source_lang": "auto",
+                    "text": "隗辛看到這兩段信息訝異地挑起眉毛。",
+                    "custom_notes": "隗辛 = Ngỗi Tân",
+                },
+            )
+            self.assertEqual(short_zh_res.status_code, 200)
+            self.assertEqual(short_zh_res.json()["detected_source_lang"], "zh")
+            self.assertIn("Ngỗi Tân", short_zh_res.json()["translated_text"])
+            self.assertIn("隗辛 翻译成 Ngỗi Tân", captured_calls[-1]["messages"][0]["content"])
+
+        # 6. File job with Hunyuan MT 1.5 blocks convert on start, succeeds on zh translating book title + chapter title + body
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            temp_storage = JobStorage(db_path=Path(tmp) / "hy_file.db")
+            temp_worker = TranslationWorkerManager(temp_storage)
+
+            doc = ParsedDocument(
+                title="神道至尊",
+                author="风轻扬",
+                toc_chapters=[],
+                full_text="第一章 初入山门\n\n" + ("林风缓缓走入山门，心中感慨万千。" * 6),
+                source_format="txt",
+            )
+            split_res = split_novel(doc, max_chunk_chars=1000)
+            temp_storage.create_job(
+                job_id="hybook1",
+                filename="hy.txt",
+                parsed=doc,
+                split_result=split_res,
+                target_units=1,
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                base_url="",
+                genre="auto",
+                include_footnotes=False,
+                source_lang="vi_convert",
+            )
+
+            with (
+                patch("app.main.storage", temp_storage),
+                patch("app.main.worker_manager", temp_worker),
+                patch("app.translator.httpx.Client", _FakeHttpxClient),
+            ):
+                bad_start = client.post(
+                    "/api/jobs/hybook1/start",
+                    json={"model_preset": "hy_mt_1_5", "source_lang": "vi_convert", "target_units": 1},
+                )
+                self.assertEqual(bad_start.status_code, 400)
+
+                ok_start = client.post(
+                    "/api/jobs/hybook1/start",
+                    json={
+                        "model_preset": "hy_mt_1_5",
+                        "source_lang": "zh",
+                        "target_units": 1,
+                        "custom_notes": "林风 = Lâm Phong",
+                    },
+                )
+                self.assertEqual(ok_start.status_code, 200)
+                for _ in range(40):
+                    st = client.get("/api/jobs/hybook1").json()
+                    if st["job"]["status"] in {"completed", "failed"}:
+                        break
+                    time.sleep(0.05)
+
+                st = client.get("/api/jobs/hybook1").json()
+                self.assertEqual(st["job"]["status"], "completed")
+                self.assertEqual(st["job"]["model_preset"], "hy_mt_1_5")
+                self.assertTrue(st["job"]["title_translated"])
+                self.assertNotIn("神道至尊", st["job"]["title"])
+
+                for t in list(temp_worker._threads.values()):
+                    t.join(timeout=2.0)
+            del temp_worker, temp_storage
+            gc.collect()
+
+        # 7. Ollama connection refused & timeout errors are non-retryable and friendly
+        self.assertTrue(_is_non_retryable_error(RuntimeError("Không kết nối được tới Ollama tại http://localhost:11434/v1")))
+        self.assertTrue(_is_non_retryable_error(RuntimeError("Ollama mất quá nhiều thời gian cho 'hy-mt1.5-7b'")))
+
+    def test_ollama_native_timeout_streaming_and_cancelation(self):
+        import threading
+        import time
+        import httpx
+        from app.config import get_max_chunk_chars, get_model_presets
+        from app.translator import OllamaTimeoutError, _call_ollama_native
+
+        # 1. Verify CPU-friendly default chunk sizes, "(chậm trên CPU)" hint, and OLLAMA_CHUNK_SCALE=2.0 for GPU users
+        presets_default = {p["id"]: p for p in get_model_presets(("gemini", "gemini-2.5-flash", ""))}
+        self.assertIn("(chậm trên CPU)", presets_default["hy_mt_1_5_7b"]["label"])
+        self.assertEqual(get_max_chunk_chars("zh", presets_default["hy_mt_1_5_7b"]), 500)
+        self.assertEqual(get_max_chunk_chars("en", presets_default["hy_mt_1_5_7b"]), 700)
+        self.assertEqual(get_max_chunk_chars("zh", presets_default["hy_mt_1_5"]), 800)
+        self.assertEqual(get_max_chunk_chars("en", presets_default["hy_mt_1_5"]), 1000)
+        self.assertEqual(get_max_chunk_chars("zh", presets_default["gemma3_4b"]), 1000)
+        self.assertEqual(get_max_chunk_chars("vi_convert", presets_default["gemma3_4b"]), 1500)
+
+        with patch.dict(os.environ, {"OLLAMA_CHUNK_SCALE": "2.0"}):
+            presets_gpu = {p["id"]: p for p in get_model_presets(("gemini", "gemini-2.5-flash", ""))}
+            self.assertEqual(get_max_chunk_chars("zh", presets_gpu["hy_mt_1_5_7b"]), 1000)
+            self.assertEqual(get_max_chunk_chars("en", presets_gpu["hy_mt_1_5_7b"]), 1400)
+            self.assertEqual(get_max_chunk_chars("zh", presets_gpu["hy_mt_1_5"]), 1600)
+            self.assertEqual(get_max_chunk_chars("zh", presets_gpu["gemma3_4b"]), 2000)
+            self.assertEqual(get_max_chunk_chars("vi_convert", presets_gpu["gemma3_4b"]), 3000)
+
+        # 2. httpx.ReadTimeout fails fast with 0 retries (1 call only, never 6)
+        timeout_attempts = 0
+
+        class _TimeoutClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+            def stream(self, method, url, json=None, **kwargs):
+                nonlocal timeout_attempts
+                timeout_attempts += 1
+                raise httpx.ReadTimeout("timed out")
+
+        with patch("app.translator.httpx.Client", _TimeoutClient):
+            with self.assertRaises(OllamaTimeoutError):
+                _call_ollama_native(
+                    base_url="http://localhost:11434/v1",
+                    model="demonbyron/HY-MT1.5-7B:latest",
+                    system_prompt=None,
+                    user_prompt="将以下文本翻译为越南语：\n测试",
+                    source_chunk="测试",
+                    source_lang="zh",
+                )
+
+            timeout_attempts = 0
+            with self.assertRaises(RuntimeError) as ctx:
+                translate_chunk_with_retry(
+                    provider="openai_compatible",
+                    model="demonbyron/HY-MT1.5-7B:latest",
+                    base_url="http://localhost:11434/v1",
+                    api_key="ollama",
+                    genre="auto",
+                    include_footnotes=False,
+                    title="Ch1",
+                    source_chunk="林风缓缓走入山门。",
+                    glossary={},
+                    source_lang="zh",
+                    prompt_profile="hunyuan_mt",
+                )
+            self.assertEqual(timeout_attempts, 1)
+            self.assertIn("OllamaTimeoutError", str(ctx.exception))
+
+        # 3. stop_event immediately aborts in-flight Ollama stream and raises InterruptedError
+        cancel_ev = threading.Event()
+        closed_flag = threading.Event()
+
+        class _SlowStreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def iter_lines(self):
+                yield json.dumps({"message": {"role": "assistant", "content": "Lâm "}, "done": False})
+                cancel_ev.set()
+                closed_flag.wait(timeout=1.5)
+                yield json.dumps({"message": {"role": "assistant", "content": "Phong"}, "done": False})
+
+        class _CancelClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def close(self):
+                closed_flag.set()
+
+            def stream(self, method, url, json=None, **kwargs):
+                return _SlowStreamResponse()
+
+        with patch("app.translator.httpx.Client", _CancelClient):
+            with self.assertRaises(InterruptedError):
+                _call_ollama_native(
+                    base_url="http://localhost:11434/v1",
+                    model="demonbyron/HY-MT1.5-7B:latest",
+                    system_prompt=None,
+                    user_prompt="将以下文本翻译为越南语：\n林风",
+                    source_chunk="林风",
+                    source_lang="zh",
+                    stop_event=cancel_ev,
+                )
+        self.assertTrue(closed_flag.is_set())
+
+        # 4. POST /api/translate-text/stream streams NDJSON events and validates bad input with HTTP 400
+        client = TestClient(app)
+        bad_stream = client.post(
+            "/api/translate-text/stream",
+            json={
+                "model_preset": "hy_mt_1_5",
+                "source_lang": "vi_convert",
+                "text": "Hắn đích thực là cao nhân.",
+            },
+        )
+        self.assertEqual(bad_stream.status_code, 400)
+
+        class _LiveStreamResponse:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def iter_lines(self):
+                yield json.dumps({"message": {"role": "assistant", "content": "Lâm Phong "}, "done": False}, ensure_ascii=False)
+                yield json.dumps({"message": {"role": "assistant", "content": "bước vào sơn môn."}, "done": False}, ensure_ascii=False)
+                yield json.dumps({"message": {"role": "assistant", "content": ""}, "done": True}, ensure_ascii=False)
+
+        class _LiveStreamClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+            def stream(self, method, url, json=None, **kwargs):
+                return _LiveStreamResponse()
+
+        with patch("app.translator.httpx.Client", _LiveStreamClient):
+            with client.stream(
+                "POST",
+                "/api/translate-text/stream",
+                json={
+                    "model_preset": "hy_mt_1_5",
+                    "source_lang": "zh",
+                    "text": "林风步入山门。",
+                    "custom_notes": "林风 = Lâm Phong",
+                },
+            ) as resp:
+                self.assertEqual(resp.status_code, 200)
+                events = [json.loads(line) for line in resp.iter_lines() if line.strip()]
+
+        event_types = [ev["type"] for ev in events]
+        self.assertEqual(event_types[0], "start")
+        self.assertIn("chunk_start", event_types)
+        self.assertEqual(event_types.count("delta"), 2)
+        self.assertIn("chunk_done", event_types)
+        self.assertEqual(event_types[-1], "done")
+        done_ev = events[-1]
+        self.assertEqual(done_ev["translated_text"], "Lâm Phong bước vào sơn môn.")
+        self.assertEqual(done_ev["detected_source_lang"], "zh")
+        self.assertGreaterEqual(done_ev["elapsed_seconds"], 0.0)
+
+    def test_prompt_token_optimization_and_conditional_schemas(self):
+        from types import SimpleNamespace
+        from app.models import ParsedDocument
+        from app.prompt_profiles import (
+            CompactLocalLLMProfile,
+            LiteraryLLMProfile,
+            filter_custom_notes_for_text,
+        )
+        from app.splitter import split_novel
+        from app.translator import _format_glossary, translate_text
+        from app.worker import _should_translate_chapter_title
+
+        lit = LiteraryLLMProfile()
+        # 1. System prompts are concise & deduplicated across all 3 source languages
+        for lang in ("vi_convert", "zh", "en"):
+            sys_p = lit.build_system_prompt("tien_hiep", True, source_lang=lang)
+            self.assertLess(len(sys_p), 1400)
+        self.assertIn("TIẾNG TRUNG GỐC", lit.build_system_prompt("auto", True, source_lang="zh"))
+        self.assertIn("TIẾNG ANH", lit.build_system_prompt("auto", True, source_lang="en"))
+
+        # 2. Plain-text output mode when neither title, footnotes, nor glossary is needed
+        plain_payload = lit.build_chunk_prompt(
+            genre="auto",
+            include_footnotes=False,
+            title="Văn bản",
+            source_chunk="Hắn đích thực là một cao thủ.",
+            glossary_text="",
+            source_lang="vi_convert",
+            include_title=False,
+            include_glossary=False,
+        )
+        self.assertIsNotNone(plain_payload.system_prompt)
+        for tag in ("<TITLE>", "<TRANSLATION>", "<FOOTNOTES>", "<GLOSSARY_JSON>"):
+            self.assertNotIn(tag, plain_payload.system_prompt)
+        self.assertNotIn("Chưa có thuật ngữ", plain_payload.user_prompt)
+
+        # Title-only vs chapter+author title prompts omit <AUTHOR> when empty
+        title_no_author = lit.build_title_prompt(title="第一章", author="", source_lang="zh", genre="auto")
+        self.assertNotIn("<AUTHOR>", title_no_author.system_prompt)
+        title_with_author = lit.build_title_prompt(title="诡秘之主", author="爱潜水的乌贼", source_lang="zh", genre="huyen_huyen")
+        self.assertIn("<AUTHOR>", title_with_author.system_prompt)
+
+        # 3. _format_glossary returns empty string when empty & caps unmatched recent entries while keeping matches
+        self.assertEqual(_format_glossary({"characters": {}, "terms": {}}, "abc"), "")
+        big_glossary = {
+            "characters": {"MatchedHero": "Anh Hùng", **{f"Other{i}": f"Khác {i}" for i in range(1, 30)}},
+            "terms": {"MatchedTerm": "Thuật Ngữ", **{f"Term{i}": f"T{i}" for i in range(1, 20)}},
+        }
+        formatted = _format_glossary(big_glossary, source_chunk="MatchedHero dùng MatchedTerm.")
+        self.assertIn("MatchedHero: Anh Hùng", formatted)
+        self.assertIn("MatchedTerm: Thuật Ngữ", formatted)
+        # Only 6 unmatched chars + 4 unmatched terms added
+        self.assertNotIn("Other10:", formatted)
+        self.assertNotIn("Term5:", formatted)
+
+        # 4. CompactLocalLLMProfile filters Key=Value notes per chunk & keeps freeform rules
+        notes = "林风 = Lâm Phong\n无关人物 = Vô Quan\nGiữ văn phong cổ trang."
+        filtered = filter_custom_notes_for_text(notes, "林风 bước vào điện.", "zh")
+        self.assertIn("林风 = Lâm Phong", filtered)
+        self.assertNotIn("无关人物", filtered)
+        self.assertIn("Giữ văn phong cổ trang.", filtered)
+        comp = CompactLocalLLMProfile()
+        comp_payload = comp.build_chunk_prompt(
+            genre="auto",
+            include_footnotes=False,
+            title="Ch1",
+            source_chunk="林风 bước vào.",
+            glossary_text="",
+            source_lang="zh",
+            custom_notes=notes,
+            previous_tail="X" * 500,
+        )
+        self.assertNotIn("无关人物", comp_payload.user_prompt)
+        self.assertIn("X" * 180, comp_payload.user_prompt)
+        self.assertNotIn("X" * 200, comp_payload.user_prompt)
+
+        # 5. translate_text disables TITLE on all chunks & GLOSSARY_JSON on single-chunk/final-chunk
+        captured_system_prompts = []
+
+        def _fake_gemini(**kwargs):
+            captured_system_prompts.append(kwargs["system_prompt"])
+            if "<TRANSLATION>" in kwargs["system_prompt"]:
+                return (
+                    "<TRANSLATION>"
+                    + ("Đây là bản dịch mượt mà đầy đủ ngữ nghĩa. " * 10)
+                    + '</TRANSLATION><GLOSSARY_JSON>{"characters": {"A": "A"}, "terms": {}}</GLOSSARY_JSON>'
+                )
+            return "Đây là bản dịch mượt mà đầy đủ ngữ nghĩa. " * 10
+
+        with patch("app.translator._call_gemini", side_effect=_fake_gemini):
+            res_single = translate_text(
+                text="Hắn đích thực là cao thủ đệ nhất thiên hạ trong chốn giang hồ.",
+                provider="gemini",
+                model="gemini-2.5-flash",
+                base_url="",
+                api_key="fake-key",
+                source_lang="vi_convert",
+                include_footnotes=False,
+                prompt_profile="literary_llm",
+            )
+            self.assertIn("Đây là bản dịch mượt mà", res_single["translated_text"])
+            self.assertNotIn("<TITLE>", captured_system_prompts[-1])
+            self.assertNotIn("<GLOSSARY_JSON>", captured_system_prompts[-1])
+            self.assertNotIn("<TRANSLATION>", captured_system_prompts[-1])
+
+        # 6. _should_translate_chapter_title skips bare numbering headers & preserves real chapter titles
+        self.assertFalse(_should_translate_chapter_title("Chương 12", "vi_convert"))
+        self.assertFalse(_should_translate_chapter_title("Chapter 3", "en"))
+        self.assertFalse(_should_translate_chapter_title("Chương 1", "zh"))
+        self.assertTrue(_should_translate_chapter_title("Chương 1: Phong ba", "vi_convert"))
+        self.assertTrue(_should_translate_chapter_title("第一章 初入山门", "zh"))
+        self.assertTrue(_should_translate_chapter_title("Chapter 1: Dawn", "en"))
+
+    def test_truncation_diagnostics_seed_bump_and_split_recovery(self):
+        # 1. Diagnostic lengths included in truncation message
+        src_long_zh = "少年看着眼前的光幕微微皱眉。" * 25
+        diag = validate_chunk_translation(src_long_zh, "Quá ngắn.", source_lang="zh")
+        self.assertIsNotNone(diag)
+        self.assertIn("Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc", diag)
+        self.assertIn("chữ Hán", diag)
+        self.assertIn("dịch:", diag)
+
+        # 2. Single-newline Chinese text splits cleanly at newline/sentence boundaries instead of mid-sentence
+        single_nl_zh = "\n".join(f"第{i}句：少年沿着青石台阶缓缓而上，山间云雾缭绕。" for i in range(1, 21))
+        parts = split_long_chapter_for_llm(single_nl_zh, max_chars=120)
+        self.assertGreater(len(parts), 3)
+        for p in parts:
+            self.assertLessEqual(len(p), 120)
+            self.assertTrue(p.endswith("。"))
+
+        # Single long Chinese paragraph with no newlines splits at Chinese sentence punctuation
+        long_zh_para = "".join(f"第{i}句：剑光闪烁，风云骤变。" for i in range(1, 18))
+        sent_parts = split_long_chapter_for_llm(long_zh_para, max_chars=90)
+        self.assertGreater(len(sent_parts), 2)
+        for sp in sent_parts:
+            self.assertLessEqual(len(sp), 90)
+            self.assertTrue(sp.endswith("。"))
+
+        # 3. Local Ollama retry bumps seed (seed=42 -> 43) and falls back to automatic half-split recovery
+        recorded = []
+
+        def _fake_ollama_invoke(**kwargs):
+            opts = kwargs.get("sampling_options") or {}
+            user_prompt = kwargs["user_prompt"]
+            source_chunk = kwargs["source_chunk"]
+            recorded.append({"seed": opts.get("seed"), "chunk_len": len(source_chunk)})
+            # Full-length chunk (2 attempts: attempt 0 seed 42, attempt 1 seed 43) simulates model stopping early
+            if len(source_chunk) > 250:
+                return "Đoạn đầu bị cắt cụt sớm."
+            # Half-chunks succeed cleanly with proportional Vietnamese translation
+            return "Thiếu niên chậm rãi bước dọc theo bậc đá xanh phủ sương mù trắng xóa. " * 6
+
+        resets = []
+        with (
+            patch("app.translator._invoke_llm", side_effect=_fake_ollama_invoke),
+            patch("app.translator.time.sleep", return_value=None),
+        ):
+            res = translate_chunk_with_retry(
+                provider="openai_compatible",
+                model="demonbyron/HY-MT1.5-1.8B",
+                base_url="http://localhost:11434/v1",
+                api_key="ollama",
+                genre="auto",
+                include_footnotes=False,
+                title="Ch1",
+                source_chunk=single_nl_zh,
+                glossary={},
+                source_lang="zh",
+                prompt_profile="hunyuan_mt",
+                sampling_options={"temperature": 0.15, "seed": 42},
+                on_attempt_start=lambda a: resets.append(a),
+            )
+
+        # First 2 calls were full-chunk attempts with seed=42 then seed=43; next calls were split sub-chunks
+        self.assertGreaterEqual(len(recorded), 4)
+        self.assertEqual(recorded[0]["seed"], 42)
+        self.assertEqual(recorded[1]["seed"], 43)
+        self.assertGreater(recorded[0]["chunk_len"], 250)
+        self.assertLessEqual(recorded[2]["chunk_len"], 250)
+        self.assertIn("Thiếu niên chậm rãi", res.translated_text)
+        self.assertIn("\n\n", res.translated_text)
+        self.assertIn(1, resets)
 
 
 if __name__ == "__main__":

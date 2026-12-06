@@ -148,6 +148,58 @@ def _looks_like_toc_block(text: str) -> bool:
     return heading_hits >= max(2, len(lines) * 0.5)
 
 
+_SENTENCE_END_RE = re.compile(r"[。！？!?…]+[”\"』」\)\]]*|(?<!\d)\.(?!\d)[”\"』」\)\]]*")
+
+
+def _split_sentences(line: str) -> list[str]:
+    """Split a single line into sentence units while keeping ending punctuation and closing quotes attached."""
+    out: list[str] = []
+    pos = 0
+    for match in _SENTENCE_END_RE.finditer(line):
+        seg = line[pos : match.end()].strip()
+        if seg:
+            out.append(seg)
+        pos = match.end()
+    tail = line[pos:].strip()
+    if tail:
+        out.append(tail)
+    return out or ([line.strip()] if line.strip() else [])
+
+
+def _split_oversized_block(block: str, max_chars: int) -> list[str]:
+    """Split an oversized block at single newlines first, then sentences, then max_chars as last resort."""
+    lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    units: list[str] = []
+    for ln in lines:
+        if len(ln) <= max_chars:
+            units.append(ln)
+            continue
+        for sent in _split_sentences(ln):
+            if len(sent) <= max_chars:
+                units.append(sent)
+            else:
+                for start in range(0, len(sent), max_chars):
+                    piece = sent[start : start + max_chars].strip()
+                    if piece:
+                        units.append(piece)
+
+    packed: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for unit in units:
+        sep = 1 if cur else 0
+        if cur and cur_len + sep + len(unit) > max_chars:
+            packed.append("\n".join(cur))
+            cur = [unit]
+            cur_len = len(unit)
+        else:
+            cur.append(unit)
+            cur_len += sep + len(unit)
+    if cur:
+        packed.append("\n".join(cur))
+    return packed
+
+
 def split_by_length(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[RawChapter]:
     paragraphs = [p.strip() for p in re.split(r"\n{2,}", text.strip()) if p.strip()]
     if not paragraphs:
@@ -158,7 +210,7 @@ def split_by_length(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[RawChap
     current_len = 0
 
     for para in paragraphs:
-        # Handle single oversized paragraph cleanly
+        # Handle single oversized paragraph cleanly (single-newline / sentence / fallback boundaries)
         if len(para) > max_chars:
             if current_parts:
                 chunks.append(
@@ -171,17 +223,15 @@ def split_by_length(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[RawChap
                 )
                 current_parts = []
                 current_len = 0
-            for start in range(0, len(para), max_chars):
-                sub = para[start : start + max_chars].strip()
-                if sub:
-                    chunks.append(
-                        RawChapter(
-                            index=len(chunks) + 1,
-                            title=f"Phần {len(chunks) + 1}",
-                            content=sub,
-                            from_toc=False,
-                        )
+            for sub in _split_oversized_block(para, max_chars):
+                chunks.append(
+                    RawChapter(
+                        index=len(chunks) + 1,
+                        title=f"Phần {len(chunks) + 1}",
+                        content=sub,
+                        from_toc=False,
                     )
+                )
             continue
 
         added_len = len(para) + (2 if current_parts else 0)

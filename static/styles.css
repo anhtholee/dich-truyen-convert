@@ -486,6 +486,21 @@ select:focus {
   gap: 8px;
 }
 
+.model-hint {
+  font-size: 0.83rem;
+  margin: -4px 0 10px;
+}
+
+.field.disabled-control,
+.checkbox-label.disabled-control {
+  opacity: 0.55;
+}
+
+.field.disabled-control select,
+.checkbox-label.disabled-control input {
+  cursor: not-allowed;
+}
+
 .notes-collapsible {
   margin-bottom: 14px;
   border: 1px solid var(--border);
@@ -527,6 +542,17 @@ select:focus {
 .notes-textarea:focus {
   outline: 2px solid rgba(31, 111, 235, 0.2);
   border-color: var(--primary);
+}
+
+.notes-format-warning {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+  font-size: 0.82rem;
+  line-height: 1.4;
 }
 
 .text-translator-grid {
@@ -584,10 +610,19 @@ select:focus {
   font-weight: 600;
 }
 
+.text-output-meta-row {
+  margin-bottom: 6px;
+  min-height: 1.25em;
+  font-size: 0.82rem;
+}
+
 .text-output-meta {
   font-size: 0.82rem;
-  min-height: 1.2em;
-  margin-bottom: 6px;
+}
+
+.text-elapsed-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .text-output-box {
