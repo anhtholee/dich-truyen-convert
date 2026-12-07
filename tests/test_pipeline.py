@@ -2140,6 +2140,338 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("\n\n", res.translated_text)
         self.assertIn(1, resets)
 
+        # 4. Inline comma/semicolon terminology pairs parse cleanly without leaking Chinese into dst
+        from app.prompt_profiles import filter_custom_notes_for_text, parse_terminology_pairs
+
+        inline_notes = "隗辛=Ngỗi Tân, 深紅之土=Thâm hồng chi thổ"
+        self.assertEqual(
+            parse_terminology_pairs(inline_notes),
+            [("隗辛", "Ngỗi Tân"), ("深紅之土", "Thâm hồng chi thổ")],
+        )
+        paren_and_inline = "林风 = Lâm Phong (nam chính, xưng Ta - Ngươi), 叶青 = Diệp Thanh; 无关 = Vô Quan"
+        self.assertEqual(
+            parse_terminology_pairs(paren_and_inline),
+            [("林风", "Lâm Phong"), ("叶青", "Diệp Thanh"), ("无关", "Vô Quan")],
+        )
+        filtered_inline = filter_custom_notes_for_text(
+            "隗辛=Ngỗi Tân, 深紅之土=Thâm hồng chi thổ\nGiữ văn phong cổ trang, không lược ý.",
+            "隗辛打开门。",
+            "zh",
+        )
+        self.assertIn("隗辛=Ngỗi Tân", filtered_inline)
+        self.assertNotIn("深紅之土", filtered_inline)
+        self.assertIn("Giữ văn phong cổ trang, không lược ý.", filtered_inline)
+
+        # 5. Leftover-CJK validation includes count, retry nudges temperature >= 0.35, and auto-splits
+        cjk_err = validate_chunk_translation(
+            src_long_zh,
+            ("Thiếu niên nhìn màn sáng trước mắt khẽ nhíu mày. " * 6) + ("少年看着眼前的光幕微微皱眉。" * 10),
+            source_lang="zh",
+        )
+        self.assertIsNotNone(cjk_err)
+        self.assertIn("sót nhiều chữ Hán", cjk_err)
+        self.assertIn("còn ", cjk_err)
+
+        cjk_calls = []
+
+        def _fake_cjk_echo_invoke(**kwargs):
+            opts = kwargs.get("sampling_options") or {}
+            chunk = kwargs["source_chunk"]
+            cjk_calls.append({"temp": opts.get("temperature"), "chunk_len": len(chunk)})
+            if len(chunk) > 250:
+                return ("Ngỗi Tân mở cửa bước ra ngoài hành lang. " * 6) + ("少年沿着青石台阶缓缓而上，山间云雾缭绕。" * 12)
+            return "Ngỗi Tân chậm rãi bước dọc theo bậc đá xanh giữa làn sương mù. " * 6
+
+        with (
+            patch("app.translator._invoke_llm", side_effect=_fake_cjk_echo_invoke),
+            patch("app.translator.time.sleep", return_value=None),
+        ):
+            res_cjk = translate_chunk_with_retry(
+                provider="openai_compatible",
+                model="demonbyron/HY-MT1.5-1.8B",
+                base_url="http://localhost:11434/v1",
+                api_key="ollama",
+                genre="auto",
+                include_footnotes=False,
+                title="Ch1",
+                source_chunk=single_nl_zh,
+                glossary={},
+                source_lang="zh",
+                prompt_profile="hunyuan_mt",
+                sampling_options={"temperature": 0.15, "seed": 42},
+            )
+        self.assertGreaterEqual(len(cjk_calls), 4)
+        self.assertEqual(cjk_calls[0]["temp"], 0.15)
+        self.assertGreaterEqual(cjk_calls[1]["temp"], 0.35)
+        self.assertLessEqual(cjk_calls[2]["chunk_len"], 250)
+        self.assertIn("Ngỗi Tân chậm rãi", res_cjk.translated_text)
+
+    def test_custom_chapter_selection_and_skip_already_translated(self):
+        import gc
+        import time
+        from app.storage import format_unit_ranges, parse_chapter_selection
+
+        # 1. Unit tests for parse_chapter_selection and format_unit_ranges
+        self.assertEqual(parse_chapter_selection("1-3", 10), [1, 2, 3])
+        self.assertEqual(parse_chapter_selection("1-3, 5, 6, 7", 10), [1, 2, 3, 5, 6, 7])
+        self.assertEqual(parse_chapter_selection("5", 10), [5])
+        self.assertEqual(parse_chapter_selection("7, 1 - 3; 2, 5–6", 10), [1, 2, 3, 5, 6, 7])
+        self.assertEqual(format_unit_ranges([1, 2, 3, 5, 6, 7]), "1-3, 5-7")
+        self.assertEqual(format_unit_ranges([4]), "4")
+
+        for bad in ("", "5-2", "0", "1-11", "abc", "1--3"):
+            with self.assertRaises(ValueError):
+                parse_chapter_selection(bad, 10)
+
+        # 2. End-to-end API & worker: 1-3 -> 1-3,5,6,7 (no retranslate!) -> single already-done -> single pending
+        client = TestClient(app)
+        html_res = client.get("/")
+        self.assertEqual(html_res.status_code, 200)
+        self.assertIn("customRangeInput", html_res.text)
+        self.assertIn("customRangeSummary", html_res.text)
+
+        novel_txt = "\n\n".join(
+            f"Chương {i}: Hành trình {i}\n\n" + (f"Nội dung chương {i} đầy đủ chi tiết và kịch tính. " * 20)
+            for i in range(1, 8)
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            temp_storage = JobStorage(db_path=Path(tmp) / "custom_sel.db")
+            temp_worker = TranslationWorkerManager(temp_storage)
+            translated_titles = []
+
+            def _fake_chunk(**kwargs):
+                translated_titles.append(kwargs["title"])
+                return TranslationChunkResult(
+                    translated_title=kwargs["title"],
+                    translated_text=f"Bản dịch hoàn chỉnh của {kwargs['title']}. " + ("Mạch văn mượt mà tự nhiên. " * 25),
+                    footnotes_text="",
+                    glossary_updates={"characters": {}, "terms": {}},
+                    retries_used=0,
+                )
+
+            with (
+                patch("app.main.storage", temp_storage),
+                patch("app.main.worker_manager", temp_worker),
+                patch("app.main.get_env_ai_config", return_value=("gemini", "gemini-2.5-flash", "")),
+                patch("app.main.get_env_api_key", return_value="fake-key"),
+                patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
+                patch("app.worker.translate_chunk_with_retry", side_effect=_fake_chunk),
+            ):
+                r_ins = client.post(
+                    "/api/inspect",
+                    files={"file": ("sel_novel.txt", io.BytesIO(novel_txt), "text/plain")},
+                )
+                self.assertEqual(r_ins.status_code, 200)
+                job_id = r_ins.json()["job_id"]
+                self.assertEqual(r_ins.json()["total_units"], 7)
+
+                # Invalid range returns HTTP 400
+                bad_res = client.post(
+                    f"/api/jobs/{job_id}/start",
+                    json={"chapter_selection": "1-99"},
+                )
+                self.assertEqual(bad_res.status_code, 400)
+
+                def _wait_done():
+                    for _ in range(50):
+                        st = client.get(f"/api/jobs/{job_id}").json()
+                        if not st["is_running"] and st["job"]["status"] in {"completed", "failed"}:
+                            return st
+                        time.sleep(0.04)
+                    return client.get(f"/api/jobs/{job_id}").json()
+
+                # Run 1: "1-3" -> translates chapters 1, 2, 3
+                r1 = client.post(f"/api/jobs/{job_id}/start", json={"chapter_selection": "1-3"})
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["selected_units"], [1, 2, 3])
+                st1 = _wait_done()
+                self.assertEqual(st1["job"]["status"], "completed")
+                self.assertEqual(st1["job"]["selected_units"], [1, 2, 3])
+                self.assertEqual(st1["job"]["selected_completed_units"], 3)
+                self.assertEqual(st1["job"]["completed_units"], 3)
+                self.assertEqual(st1["audit"]["completed_unit_indices"], [1, 2, 3])
+                self.assertEqual(len(translated_titles), 3)
+
+                # Run 2: "1-3, 5, 6, 7" -> must skip 1, 2, 3 and translate ONLY 5, 6, 7
+                r2 = client.post(f"/api/jobs/{job_id}/start", json={"chapter_selection": "1-3, 5, 6, 7"})
+                self.assertEqual(r2.status_code, 200)
+                st2 = _wait_done()
+                self.assertEqual(st2["job"]["status"], "completed")
+                self.assertEqual(st2["job"]["selected_units"], [1, 2, 3, 5, 6, 7])
+                self.assertEqual(st2["job"]["selected_completed_units"], 6)
+                self.assertEqual(st2["job"]["completed_units"], 6)
+                self.assertEqual(st2["audit"]["completed_unit_indices"], [1, 2, 3, 5, 6, 7])
+                self.assertEqual(
+                    translated_titles,
+                    [
+                        "Chương 1: Hành trình 1",
+                        "Chương 2: Hành trình 2",
+                        "Chương 3: Hành trình 3",
+                        "Chương 5: Hành trình 5",
+                        "Chương 6: Hành trình 6",
+                        "Chương 7: Hành trình 7",
+                    ],
+                )
+
+                # Run 3: single already-translated chapter "5" -> 0 new calls, reflected as already translated
+                r3 = client.post(f"/api/jobs/{job_id}/start", json={"chapter_selection": "5"})
+                self.assertEqual(r3.status_code, 200)
+                st3 = _wait_done()
+                self.assertEqual(st3["job"]["status"], "completed")
+                self.assertEqual(st3["job"]["selected_units"], [5])
+                self.assertEqual(st3["job"]["selected_completed_units"], 1)
+                self.assertIn("không dịch lại", st3["job"]["status_message"])
+                self.assertEqual(len(translated_titles), 6)
+
+                # Run 4: single untranslated chapter "4" -> translates ONLY chapter 4
+                r4 = client.post(f"/api/jobs/{job_id}/start", json={"chapter_selection": "4"})
+                self.assertEqual(r4.status_code, 200)
+                st4 = _wait_done()
+                self.assertEqual(st4["job"]["status"], "completed")
+                self.assertEqual(st4["job"]["selected_units"], [4])
+                self.assertEqual(st4["job"]["selected_completed_units"], 1)
+                self.assertEqual(st4["job"]["completed_units"], 7)
+                self.assertEqual(st4["audit"]["completed_unit_indices"], [1, 2, 3, 4, 5, 6, 7])
+                self.assertEqual(translated_titles[-1], "Chương 4: Hành trình 4")
+                self.assertEqual(len(translated_titles), 7)
+
+                # Inspect resume exposes completed_unit_indices and selected_units
+                r_reins = client.post(
+                    "/api/inspect",
+                    files={"file": ("sel_novel.txt", io.BytesIO(novel_txt), "text/plain")},
+                )
+                self.assertEqual(r_reins.status_code, 200)
+                self.assertEqual(r_reins.json()["completed_unit_indices"], [1, 2, 3, 4, 5, 6, 7])
+                self.assertEqual(r_reins.json()["selected_units"], [4])
+
+                for t in list(temp_worker._threads.values()):
+                    t.join(timeout=2.0)
+            del temp_worker, temp_storage
+            gc.collect()
+
+    def test_skip_chapters_persists_through_full_book_translation(self):
+        import gc
+        import time
+
+        client = TestClient(app)
+        html_res = client.get("/")
+        self.assertIn("skipChaptersInput", html_res.text)
+
+        novel_txt = "\n\n".join(
+            f"Chương {i}: Mục {i}\n\n" + (f"Nội dung mục {i} đầy đủ tình tiết hấp dẫn. " * 20)
+            for i in range(1, 7)
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            temp_storage = JobStorage(db_path=Path(tmp) / "skip_test.db")
+            temp_worker = TranslationWorkerManager(temp_storage)
+            called_titles = []
+
+            def _fake_chunk(**kwargs):
+                called_titles.append(kwargs["title"])
+                return TranslationChunkResult(
+                    translated_title=kwargs["title"],
+                    translated_text=f"Bản dịch hoàn chỉnh của {kwargs['title']}. " + ("Văn phong trôi chảy. " * 25),
+                    footnotes_text="",
+                    glossary_updates={"characters": {}, "terms": {}},
+                    retries_used=0,
+                )
+
+            with (
+                patch("app.main.storage", temp_storage),
+                patch("app.main.worker_manager", temp_worker),
+                patch("app.main.get_env_ai_config", return_value=("gemini", "gemini-2.5-flash", "")),
+                patch("app.main.get_env_api_key", return_value="fake-key"),
+                patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))),
+                patch("app.worker.translate_chunk_with_retry", side_effect=_fake_chunk),
+            ):
+                r_ins = client.post(
+                    "/api/inspect",
+                    files={"file": ("skip_novel.txt", io.BytesIO(novel_txt), "text/plain")},
+                )
+                job_id = r_ins.json()["job_id"]
+
+                # Invalid skip expression returns HTTP 400
+                bad_skip = client.post(f"/api/jobs/{job_id}/start", json={"skip_chapters": "1-99"})
+                self.assertEqual(bad_skip.status_code, 400)
+
+                def _wait_done():
+                    for _ in range(50):
+                        st = client.get(f"/api/jobs/{job_id}").json()
+                        if not st["is_running"] and st["job"]["status"] in {"completed", "failed"}:
+                            return st
+                        time.sleep(0.04)
+                    return client.get(f"/api/jobs/{job_id}").json()
+
+                # Run 1: translate first 4 chapters while skipping chapters 1 and 2
+                r1 = client.post(
+                    f"/api/jobs/{job_id}/start",
+                    json={"target_units": 4, "skip_chapters": "1-2"},
+                )
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.json()["skipped_units"], [1, 2])
+                st1 = _wait_done()
+                self.assertEqual(st1["job"]["status"], "completed")
+                self.assertEqual(st1["job"]["skipped_units"], [1, 2])
+                self.assertEqual(st1["audit"]["completed_unit_indices"], [3, 4])
+                self.assertEqual(st1["audit"]["missing_in_between"], [])
+                self.assertEqual(called_titles, ["Chương 3: Mục 3", "Chương 4: Mục 4"])
+
+                # Run 2: "Dịch toàn bộ truyện" without re-sending skip_chapters -> must STILL skip 1, 2 and translate only 5, 6
+                r2 = client.post(f"/api/jobs/{job_id}/start", json={"target_units": 6})
+                self.assertEqual(r2.status_code, 200)
+                st2 = _wait_done()
+                self.assertEqual(st2["job"]["status"], "completed")
+                self.assertEqual(st2["job"]["skipped_units"], [1, 2])
+                self.assertEqual(st2["audit"]["completed_unit_indices"], [3, 4, 5, 6])
+                self.assertEqual(st2["audit"]["missing_in_between"], [])
+                self.assertEqual(
+                    called_titles,
+                    ["Chương 3: Mục 3", "Chương 4: Mục 4", "Chương 5: Mục 5", "Chương 6: Mục 6"],
+                )
+
+                # Chapters 1 and 2 remain completely untouched in DB
+                chapters_db = {c["unit_index"]: c for c in temp_storage.get_chapters(job_id)}
+                self.assertEqual(chapters_db[1]["status"], "pending")
+                self.assertEqual(chapters_db[1]["translated_text"], "")
+                self.assertEqual(chapters_db[2]["status"], "pending")
+                self.assertEqual(chapters_db[2]["translated_text"], "")
+
+                # Re-upload resume returns skipped_units=[1, 2]
+                r_re = client.post(
+                    "/api/inspect",
+                    files={"file": ("skip_novel.txt", io.BytesIO(novel_txt), "text/plain")},
+                )
+                self.assertEqual(r_re.json()["skipped_units"], [1, 2])
+                self.assertEqual(r_re.json()["missing_in_between"], [])
+
+                # Run 3: clearing skip_chapters="" translates previously skipped 1 and 2 without redoing 3..6
+                r3 = client.post(
+                    f"/api/jobs/{job_id}/start",
+                    json={"target_units": 6, "skip_chapters": ""},
+                )
+                self.assertEqual(r3.status_code, 200)
+                st3 = _wait_done()
+                self.assertEqual(st3["job"]["skipped_units"], [])
+                self.assertEqual(st3["audit"]["completed_unit_indices"], [1, 2, 3, 4, 5, 6])
+                self.assertEqual(
+                    called_titles,
+                    [
+                        "Chương 3: Mục 3",
+                        "Chương 4: Mục 4",
+                        "Chương 5: Mục 5",
+                        "Chương 6: Mục 6",
+                        "Chương 1: Mục 1",
+                        "Chương 2: Mục 2",
+                    ],
+                )
+
+                for t in list(temp_worker._threads.values()):
+                    t.join(timeout=2.0)
+            del temp_worker, temp_storage
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

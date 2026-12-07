@@ -22,6 +22,11 @@
     unitCountField: document.getElementById("unitCountField"),
     unitCountLabel: document.getElementById("unitCountLabel"),
     unitCountInput: document.getElementById("unitCountInput"),
+    customRangeField: document.getElementById("customRangeField"),
+    customRangeLabel: document.getElementById("customRangeLabel"),
+    customRangeInput: document.getElementById("customRangeInput"),
+    skipChaptersInput: document.getElementById("skipChaptersInput"),
+    customRangeSummary: document.getElementById("customRangeSummary"),
     fileFootnotesLabel: document.getElementById("fileFootnotesLabel"),
     footnotesCheckbox: document.getElementById("footnotesCheckbox"),
     fileNotesDetails: document.getElementById("fileNotesDetails"),
@@ -107,6 +112,8 @@
   let activeJobId = null;
   let activeTotalUnits = 0;
   let activeHasChapters = true;
+  let activeCompletedUnits = new Set();
+  let activeJobRunning = false;
   let pollTimer = null;
   let lastPreviewCompleted = 0;
   let manualPreviewLoaded = false;
@@ -164,10 +171,191 @@
     els.fileSummary.classList.remove("hidden");
   }
 
+  function formatUnitRangesClient(units) {
+    const ordered = Array.from(new Set((units || []).map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 1))).sort((a, b) => a - b);
+    if (!ordered.length) return "";
+    const ranges = [];
+    let start = ordered[0];
+    let prev = ordered[0];
+    for (let i = 1; i < ordered.length; i += 1) {
+      const num = ordered[i];
+      if (num === prev + 1) {
+        prev = num;
+      } else {
+        ranges.push(start === prev ? String(start) : `${start}-${prev}`);
+        start = prev = num;
+      }
+    }
+    ranges.push(start === prev ? String(start) : `${start}-${prev}`);
+    return ranges.join(", ");
+  }
+
+  function parseChapterSelectionClient(spec, totalUnits) {
+    const clean = (spec || "").trim();
+    if (!clean) {
+      return { ok: false, error: "Nhập số chương/mục cần dịch (VD: 1-3, 5, 6, 7 hoặc 4).", units: [] };
+    }
+    const tokens = clean.split(/[,;，；]+/).map((t) => t.trim()).filter(Boolean);
+    if (!tokens.length) {
+      return { ok: false, error: "Nhập số chương/mục cần dịch (VD: 1-3, 5, 6, 7 hoặc 4).", units: [] };
+    }
+    const selected = new Set();
+    const tokenRe = /^(\d+)(?:\s*[-–—]\s*(\d+))?$/;
+    for (const tok of tokens) {
+      const m = tok.match(tokenRe);
+      if (!m) {
+        return {
+          ok: false,
+          error: `Định dạng không hợp lệ: "${tok}". Chỉ hỗ trợ số đơn hoặc khoảng (VD: 1-3, 5, 6, 7).`,
+          units: [],
+        };
+      }
+      const start = parseInt(m[1], 10);
+      const end = m[2] !== undefined ? parseInt(m[2], 10) : start;
+      if (start < 1 || end < 1) {
+        return { ok: false, error: `Số chương/mục phải từ 1 trở lên (không hợp lệ: "${tok}").`, units: [] };
+      }
+      if (start > end) {
+        return { ok: false, error: `Khoảng không hợp lệ "${tok}": số bắt đầu phải nhỏ hơn hoặc bằng số kết thúc.`, units: [] };
+      }
+      if (totalUnits > 0 && end > totalUnits) {
+        return { ok: false, error: `Mục ${end} vượt quá tổng số mục của truyện (${totalUnits}).`, units: [] };
+      }
+      for (let i = start; i <= end; i += 1) {
+        selected.add(i);
+      }
+    }
+    return { ok: true, error: "", units: Array.from(selected).sort((a, b) => a - b) };
+  }
+
+  function getSkippedUnitsParsed() {
+    const raw = els.skipChaptersInput ? els.skipChaptersInput.value.trim() : "";
+    if (!raw) return { ok: true, error: "", units: [] };
+    return parseChapterSelectionClient(raw, activeTotalUnits);
+  }
+
+  function isRangeSelectionValid() {
+    if (!getSkippedUnitsParsed().ok) return false;
+    if (!els.rangeModeSelect || els.rangeModeSelect.value !== "custom") return true;
+    const raw = els.customRangeInput ? els.customRangeInput.value : "";
+    return parseChapterSelectionClient(raw, activeTotalUnits).ok;
+  }
+
+  function updateRangeSelectionPreview() {
+    if (!els.customRangeSummary) return true;
+    const mode = els.rangeModeSelect ? els.rangeModeSelect.value : "all";
+    const unitLabel = activeHasChapters ? "chương" : "mục";
+
+    if (!activeJobId) {
+      els.customRangeSummary.textContent = "";
+      els.customRangeSummary.className = "range-summary hidden";
+      return true;
+    }
+
+    const skipParsed = getSkippedUnitsParsed();
+    if (!skipParsed.ok) {
+      els.customRangeSummary.textContent = `Mục bỏ qua không hợp lệ: ${skipParsed.error}`;
+      els.customRangeSummary.className = "range-summary is-error";
+      return false;
+    }
+    const skipSet = new Set(skipParsed.units);
+
+    if (mode === "custom") {
+      const raw = els.customRangeInput ? els.customRangeInput.value : "";
+      const parsed = parseChapterSelectionClient(raw, activeTotalUnits);
+      if (!parsed.ok) {
+        els.customRangeSummary.textContent = parsed.error;
+        els.customRangeSummary.className = "range-summary is-error";
+        return false;
+      }
+      const skippedInSel = parsed.units.filter((u) => skipSet.has(u));
+      const activeUnits = parsed.units.filter((u) => !skipSet.has(u));
+      const doneUnits = activeUnits.filter((u) => activeCompletedUnits.has(u));
+      const todoUnits = activeUnits.filter((u) => !activeCompletedUnits.has(u));
+      const selLabel = formatUnitRangesClient(parsed.units);
+      const skipNote = skippedInSel.length > 0 ? ` • Bỏ qua ${skippedInSel.length} (${formatUnitRangesClient(skippedInSel)})` : "";
+      if (activeUnits.length === 0) {
+        els.customRangeSummary.textContent = `Tất cả ${parsed.units.length} ${unitLabel} đã chọn (${selLabel}) đều nằm trong danh sách bỏ qua.`;
+        els.customRangeSummary.className = "range-summary is-done";
+      } else if (todoUnits.length === 0) {
+        els.customRangeSummary.textContent = `Tất cả ${activeUnits.length} ${unitLabel} cần dịch (${formatUnitRangesClient(activeUnits)}) đều đã được dịch trước đó — sẽ không dịch lại.${skipNote}`;
+        els.customRangeSummary.className = "range-summary is-done";
+      } else if (doneUnits.length > 0) {
+        els.customRangeSummary.textContent =
+          `Đã chọn ${parsed.units.length} ${unitLabel} (${selLabel})${skipNote} • Đã dịch sẵn ${doneUnits.length} (${formatUnitRangesClient(doneUnits)} — sẽ bỏ qua) • Cần dịch mới: ${todoUnits.length} (${formatUnitRangesClient(todoUnits)}).`;
+        els.customRangeSummary.className = "range-summary";
+      } else {
+        els.customRangeSummary.textContent = `Đã chọn ${parsed.units.length} ${unitLabel} (${selLabel})${skipNote} • Sẽ dịch mới ${todoUnits.length} ${unitLabel} (${formatUnitRangesClient(todoUnits)}).`;
+        els.customRangeSummary.className = "range-summary";
+      }
+      return true;
+    }
+
+    if (mode === "partial" && (activeCompletedUnits.size > 0 || skipSet.size > 0)) {
+      const n = Math.max(1, Math.min(activeTotalUnits || 1, parseInt(els.unitCountInput.value || "1", 10) || 1));
+      const units = [];
+      for (let i = 1; i <= n; i += 1) units.push(i);
+      const skippedInSel = units.filter((u) => skipSet.has(u));
+      const activeUnits = units.filter((u) => !skipSet.has(u));
+      const doneUnits = activeUnits.filter((u) => activeCompletedUnits.has(u));
+      const todoUnits = activeUnits.filter((u) => !activeCompletedUnits.has(u));
+      if (skippedInSel.length > 0 || doneUnits.length > 0) {
+        const skipNote = skippedInSel.length > 0 ? `Bỏ qua ${skippedInSel.length} (${formatUnitRangesClient(skippedInSel)}) • ` : "";
+        if (activeUnits.length === 0) {
+          els.customRangeSummary.textContent = `Tất cả ${n} ${unitLabel} đầu (1-${n}) đều nằm trong danh sách bỏ qua.`;
+          els.customRangeSummary.className = "range-summary is-done";
+        } else if (todoUnits.length === 0) {
+          els.customRangeSummary.textContent = `${skipNote}Tất cả ${activeUnits.length} ${unitLabel} còn lại đều đã được dịch trước đó — sẽ không dịch lại.`;
+          els.customRangeSummary.className = "range-summary is-done";
+        } else {
+          const donePart = doneUnits.length > 0 ? `Đã dịch sẵn ${doneUnits.length} (${formatUnitRangesClient(doneUnits)} — giữ nguyên) • ` : "";
+          els.customRangeSummary.textContent =
+            `Trong ${n} ${unitLabel} đầu: ${skipNote}${donePart}Cần dịch: ${todoUnits.length} (${formatUnitRangesClient(todoUnits)}).`;
+          els.customRangeSummary.className = "range-summary";
+        }
+        return true;
+      }
+    }
+
+    if (mode === "all" && skipSet.size > 0) {
+      const n = activeTotalUnits || 0;
+      let doneInActive = 0;
+      let todoCount = 0;
+      for (let i = 1; i <= n; i += 1) {
+        if (skipSet.has(i)) continue;
+        if (activeCompletedUnits.has(i)) doneInActive += 1;
+        else todoCount += 1;
+      }
+      const skipNote = `Bỏ qua ${skipParsed.units.length} ${unitLabel} (${formatUnitRangesClient(skipParsed.units)})`;
+      if (todoCount === 0) {
+        els.customRangeSummary.textContent = `Toàn bộ truyện (${skipNote}) — đã dịch xong tất cả ${doneInActive} ${unitLabel} cần dịch.`;
+        els.customRangeSummary.className = "range-summary is-done";
+      } else {
+        const donePart = doneInActive > 0 ? ` • Đã dịch sẵn ${doneInActive}` : "";
+        els.customRangeSummary.textContent = `Toàn bộ truyện: ${skipNote}${donePart} • Còn lại cần dịch: ${todoCount} ${unitLabel}.`;
+        els.customRangeSummary.className = "range-summary";
+      }
+      return true;
+    }
+
+    els.customRangeSummary.textContent = "";
+    els.customRangeSummary.className = "range-summary hidden";
+    return true;
+  }
+
   function updateRangeUI() {
-    const isPartial = els.rangeModeSelect.value === "partial";
+    const mode = els.rangeModeSelect.value;
+    const isPartial = mode === "partial";
+    const isCustom = mode === "custom";
     els.unitCountField.classList.toggle("hidden", !isPartial);
+    if (els.customRangeField) els.customRangeField.classList.toggle("hidden", !isCustom);
     els.unitCountLabel.textContent = activeHasChapters ? "Số chương đầu muốn dịch" : "Số đoạn (chunk) đầu muốn dịch";
+    if (els.customRangeLabel) {
+      els.customRangeLabel.textContent = activeHasChapters
+        ? `Chọn chương cần dịch (1-${activeTotalUnits || "N"})`
+        : `Chọn đoạn cần dịch (1-${activeTotalUnits || "N"})`;
+    }
+    updateRangeSelectionPreview();
   }
 
   function formatDuration(seconds, showDecimal = false) {
@@ -318,23 +506,48 @@
     activeJobId = job.id;
     activeTotalUnits = job.total_units;
     activeHasChapters = job.has_chapters;
+    const completedIndices =
+      (data.audit && Array.isArray(data.audit.completed_unit_indices)
+        ? data.audit.completed_unit_indices
+        : (data.chapters || []).filter((c) => c.status === "completed").map((c) => c.unit_index));
+    activeCompletedUnits = new Set(completedIndices.map((n) => Number(n)));
+
     if (els.bookTitle && job.title) {
       els.bookTitle.textContent = job.title + (job.author ? ` — ${job.author}` : "");
     }
 
     els.progressCard.classList.remove("hidden");
-    const target = Math.max(1, job.target_units);
+    const selectedUnits = Array.isArray(job.selected_units) ? job.selected_units : [];
+    const skippedUnits = Array.isArray(job.skipped_units) ? job.skipped_units : [];
+    const skippedSet = new Set(skippedUnits.map((n) => Number(n)));
+    const hasCustomSelection = selectedUnits.length > 0;
     const done = job.completed_units || 0;
-    const pct = Math.min(100, Math.round((done / target) * 100));
+
+    const baseTargets = hasCustomSelection
+      ? selectedUnits.map((n) => Number(n))
+      : Array.from({ length: Math.max(1, job.target_units) }, (_, i) => i + 1);
+    const activeTargets = baseTargets.filter((u) => !skippedSet.has(u));
+    const selTotal = activeTargets.length;
+    const selDone = activeTargets.filter((u) => activeCompletedUnits.has(u)).length;
+    const pct = selTotal > 0 ? Math.min(100, Math.round((selDone / selTotal) * 100)) : 100;
+    const skipBadge = skippedUnits.length > 0 ? ` • Bỏ qua: ${formatUnitRangesClient(skippedUnits)}` : "";
 
     els.progressFill.style.width = `${pct}%`;
     els.progressPercent.textContent = `${pct}%`;
-    els.unitCounter.textContent = `${done} / ${target} (Tổng: ${job.total_units})`;
+    if (hasCustomSelection) {
+      const rangeLabel = formatUnitRangesClient(selectedUnits);
+      els.unitCounter.textContent = `Đã chọn (${rangeLabel}): ${selDone} / ${selTotal}${skipBadge} • Tổng đã dịch: ${done} / ${job.total_units}`;
+    } else if (skippedUnits.length > 0) {
+      els.unitCounter.textContent = `${selDone} / ${selTotal} mục cần dịch (Tổng: ${job.total_units}${skipBadge})`;
+    } else {
+      els.unitCounter.textContent = `${done} / ${Math.max(1, job.target_units)} (Tổng: ${job.total_units})`;
+    }
     const clock = formatClockTime(job.updated_at);
     els.lastUpdated.textContent = clock ? `Cập nhật: ${clock}` : "";
 
     // Trust live thread state (is_running) so an orphaned DB 'running' row does not spin forever
     const running = Boolean(is_running);
+    activeJobRunning = running;
     const orphanedRunning = !running && job.status === "running";
     const displayStatus = orphanedRunning ? "paused" : job.status;
     const statusText = orphanedRunning
@@ -373,7 +586,15 @@
       }
       els.errorBox.classList.remove("hidden");
     } else {
-      clearErrorBox();
+      const skipParsed = getSkippedUnitsParsed();
+    if (!skipParsed.ok) {
+      updateRangeSelectionPreview();
+      alert(`Mục bỏ qua không hợp lệ: ${skipParsed.error}`);
+      return;
+    }
+    const skipChapters = els.skipChaptersInput ? els.skipChaptersInput.value.trim() : "";
+
+    clearErrorBox();
     }
 
     const gaps = (data.audit && data.audit.missing_in_between) || [];
@@ -385,16 +606,23 @@
     }
 
     const isPausing = running && (job.status_message || "").startsWith("Đang tạm dừng");
-    els.startBtn.disabled = running || !activeJobId;
+    els.startBtn.disabled = running || !activeJobId || !isRangeSelectionValid();
     els.pauseBtn.classList.toggle("hidden", !running);
     els.pauseBtn.disabled = isPausing;
     els.pauseBtn.textContent = isPausing ? "Đang tạm dừng..." : "Tạm dừng";
-    const canResume = !running && (job.status === "paused" || job.status === "failed" || done < target);
+    const canResume = !running && (job.status === "paused" || job.status === "failed" || selDone < selTotal);
     els.resumeBtn.classList.toggle("hidden", !canResume);
-    const hasRemaining = !running && target < job.total_units;
+    let remainingUntranslatedOutsideSkip = 0;
+    for (let u = 1; u <= job.total_units; u += 1) {
+      if (!skippedSet.has(u) && !activeCompletedUnits.has(u)) {
+        remainingUntranslatedOutsideSkip += 1;
+      }
+    }
+    const hasRemaining = !running && remainingUntranslatedOutsideSkip > 0 && (hasCustomSelection || baseTargets.length < job.total_units);
     els.translateAllBtn.classList.toggle("hidden", !hasRemaining);
     const canReset = !running && (done > 0 || job.status === "paused" || job.status === "failed" || job.status === "completed");
     els.resetBtn.classList.toggle("hidden", !canReset);
+    updateRangeSelectionPreview();
 
     els.refreshPreviewBtn.disabled = running;
     if (done > 0) {
@@ -456,13 +684,33 @@
 
   async function startTranslation(overrideTargetUnits = null) {
     if (!activeJobId) return;
-    const isPartial = els.rangeModeSelect.value === "partial";
+    const mode = els.rangeModeSelect.value;
     let targetUnits = activeTotalUnits;
+    let chapterSelection = "";
     if (overrideTargetUnits !== null) {
       targetUnits = overrideTargetUnits;
-    } else if (isPartial) {
+      chapterSelection = "";
+    } else if (mode === "custom") {
+      const rawSpec = els.customRangeInput ? els.customRangeInput.value.trim() : "";
+      const parsed = parseChapterSelectionClient(rawSpec, activeTotalUnits);
+      if (!parsed.ok) {
+        updateRangeSelectionPreview();
+        alert(parsed.error);
+        return;
+      }
+      chapterSelection = rawSpec;
+      targetUnits = parsed.units.length;
+    } else if (mode === "partial") {
       targetUnits = Math.max(1, parseInt(els.unitCountInput.value || "1", 10));
     }
+
+    const skipParsed = getSkippedUnitsParsed();
+    if (!skipParsed.ok) {
+      updateRangeSelectionPreview();
+      alert(`Mục bỏ qua không hợp lệ: ${skipParsed.error}`);
+      return;
+    }
+    const skipChapters = els.skipChaptersInput ? els.skipChaptersInput.value.trim() : "";
 
     clearErrorBox();
     els.progressCard.classList.remove("hidden");
@@ -490,6 +738,8 @@
           genre: els.genreSelect.value,
           include_footnotes: els.footnotesCheckbox.checked,
           target_units: targetUnits,
+          chapter_selection: chapterSelection || null,
+          skip_chapters: skipChapters,
           custom_notes: els.fileCustomNotesInput ? els.fileCustomNotesInput.value : "",
         }),
       });
@@ -527,7 +777,13 @@
         titleEl.textContent = j.title;
         const metaEl = document.createElement("span");
         metaEl.className = "muted";
-        metaEl.textContent = ` (${j.completed_units}/${j.target_units} - ${STATUS_LABELS[j.status] || j.status})`;
+        const jSel = Array.isArray(j.selected_units) ? j.selected_units : [];
+        if (jSel.length > 0) {
+          const jSelDone = typeof j.selected_completed_units === "number" ? j.selected_completed_units : j.completed_units;
+          metaEl.textContent = ` (Đã chọn ${jSelDone}/${jSel.length} • Tổng ${j.completed_units}/${j.total_units} - ${STATUS_LABELS[j.status] || j.status})`;
+        } else {
+          metaEl.textContent = ` (${j.completed_units}/${j.target_units} - ${STATUS_LABELS[j.status] || j.status})`;
+        }
         left.appendChild(titleEl);
         left.appendChild(metaEl);
 
@@ -550,6 +806,22 @@
               els.sourceLangSelect.value = d.job.source_lang;
             }
             setNotesBox(els.fileNotesDetails, els.fileCustomNotesInput, d.job.custom_notes || "");
+            if (Array.isArray(d.job.selected_units) && d.job.selected_units.length > 0) {
+              els.rangeModeSelect.value = "custom";
+              if (els.customRangeInput) {
+                els.customRangeInput.value = formatUnitRangesClient(d.job.selected_units);
+              }
+            } else if (d.job.target_units < d.job.total_units) {
+              els.rangeModeSelect.value = "partial";
+              els.unitCountInput.value = String(d.job.target_units);
+            } else {
+              els.rangeModeSelect.value = "all";
+            }
+            if (els.skipChaptersInput) {
+              els.skipChaptersInput.value = Array.isArray(d.job.skipped_units) && d.job.skipped_units.length > 0
+                ? formatUnitRangesClient(d.job.skipped_units)
+                : "";
+            }
             renderFileSummary({
               title: d.job.title,
               author: d.job.author,
@@ -563,6 +835,7 @@
               isInspect: false,
             });
             renderJobState(d);
+            updateRangeUI();
             syncFileModelCapabilities();
             if (d.is_running) startPolling();
           }
@@ -739,9 +1012,9 @@
       notesWarnEl: els.fileNotesFormatWarning,
     });
     if (els.startBtn) {
-      els.startBtn.disabled = !activeJobId || !compatible;
+      els.startBtn.disabled = !activeJobId || !compatible || activeJobRunning || !isRangeSelectionValid();
     }
-    if (els.resumeBtn) els.resumeBtn.disabled = !compatible;
+    if (els.resumeBtn) els.resumeBtn.disabled = !compatible || !isRangeSelectionValid();
     if (els.translateAllBtn) els.translateAllBtn.disabled = !compatible;
     return compatible;
   }
@@ -1016,7 +1289,28 @@
     switchTab(initialTab);
   }
 
-  els.rangeModeSelect.addEventListener("change", updateRangeUI);
+  els.rangeModeSelect.addEventListener("change", () => {
+    updateRangeUI();
+    syncFileModelCapabilities();
+  });
+  if (els.unitCountInput) {
+    els.unitCountInput.addEventListener("input", () => {
+      updateRangeSelectionPreview();
+      syncFileModelCapabilities();
+    });
+  }
+  if (els.customRangeInput) {
+    els.customRangeInput.addEventListener("input", () => {
+      updateRangeSelectionPreview();
+      syncFileModelCapabilities();
+    });
+  }
+  if (els.skipChaptersInput) {
+    els.skipChaptersInput.addEventListener("input", () => {
+      updateRangeSelectionPreview();
+      syncFileModelCapabilities();
+    });
+  }
 
   els.fileInput.addEventListener("change", async () => {
     const file = els.fileInput.files[0];
@@ -1024,6 +1318,14 @@
     els.inspectStatus.textContent = "Đang đọc và phân tích cấu trúc truyện...";
     els.startBtn.disabled = true;
     els.fileSummary.classList.add("hidden");
+    const skipParsed = getSkippedUnitsParsed();
+    if (!skipParsed.ok) {
+      updateRangeSelectionPreview();
+      alert(`Mục bỏ qua không hợp lệ: ${skipParsed.error}`);
+      return;
+    }
+    const skipChapters = els.skipChaptersInput ? els.skipChaptersInput.value.trim() : "";
+
     clearErrorBox();
     clearGapNotice();
     resetActivityLog();
@@ -1045,6 +1347,8 @@
       activeJobId = data.job_id;
       activeTotalUnits = data.total_units;
       activeHasChapters = data.has_chapters;
+      activeCompletedUnits = new Set((data.completed_unit_indices || []).map((n) => Number(n)));
+      activeJobRunning = false;
       lastPreviewCompleted = 0;
 
       const unitLabel = data.has_chapters ? "chương" : "đoạn (chunk)";
@@ -1057,9 +1361,26 @@
           const nextUnit = data.next_unit || done + 1;
           els.inspectStatus.textContent = `📂 Tìm thấy phiên dịch cũ: đã dịch đủ ${done}/${data.total_units} ${unitLabel} (không thiếu mục nào ở giữa). Tiếp tục từ mục ${nextUnit}.`;
         }
+        if (Array.isArray(data.selected_units) && data.selected_units.length > 0) {
+          els.rangeModeSelect.value = "custom";
+          if (els.customRangeInput) {
+            els.customRangeInput.value = formatUnitRangesClient(data.selected_units);
+          }
+        }
+        if (els.skipChaptersInput) {
+          els.skipChaptersInput.value = Array.isArray(data.skipped_units) && data.skipped_units.length > 0
+            ? formatUnitRangesClient(data.skipped_units)
+            : "";
+        }
         lastPreviewCompleted = -1; // force PDF reload when output card opens
       } else {
         els.inspectStatus.textContent = "Đã phân tích xong.";
+        if (els.rangeModeSelect.value === "custom" && els.customRangeInput) {
+          els.customRangeInput.value = "";
+        }
+        if (els.skipChaptersInput) {
+          els.skipChaptersInput.value = "";
+        }
       }
       if (els.modelPresetSelect && data.model_preset) {
         els.modelPresetSelect.value = data.model_preset;
@@ -1151,7 +1472,16 @@
     }
     lastPreviewCompleted = 0;
     manualPreviewLoaded = false;
+    activeCompletedUnits = new Set();
     resetActivityLog(activeJobId);
+    const skipParsed = getSkippedUnitsParsed();
+    if (!skipParsed.ok) {
+      updateRangeSelectionPreview();
+      alert(`Mục bỏ qua không hợp lệ: ${skipParsed.error}`);
+      return;
+    }
+    const skipChapters = els.skipChaptersInput ? els.skipChaptersInput.value.trim() : "";
+
     clearErrorBox();
     clearGapNotice();
     els.pdfPreviewFrame.removeAttribute("src");
@@ -1159,6 +1489,8 @@
     els.outputCard.classList.add("hidden");
     els.startBtn.disabled = false;
     await pollJob();
+    updateRangeUI();
+    syncFileModelCapabilities();
     loadHistory();
   });
 

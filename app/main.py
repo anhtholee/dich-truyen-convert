@@ -34,7 +34,7 @@ from app.config import (
 from app.exporters import export_novel
 from app.parsers import SUPPORTED_EXTENSIONS, parse_novel_file
 from app.splitter import split_novel
-from app.storage import JobStorage, count_words_and_tokens
+from app.storage import JobStorage, count_words_and_tokens, parse_chapter_selection
 from app.translator import GENRE_LABELS, SOURCE_LANG_LABELS, detect_source_language, translate_text
 from app.worker import TranslationWorkerManager
 
@@ -56,6 +56,8 @@ class StartJobRequest(BaseModel):
     genre: str = "auto"
     include_footnotes: bool = True
     target_units: Optional[int] = None
+    chapter_selection: Optional[str] = None
+    skip_chapters: Optional[str] = None
     custom_notes: Optional[str] = None
 
 
@@ -349,6 +351,9 @@ async def inspect_file(file: UploadFile = File(...)):
             "sample_titles": [c["title"] for c in chapters[:5]],
             "resumed": True,
             "completed_units": audit["valid_completed_units"],
+            "completed_unit_indices": audit.get("completed_unit_indices", []),
+            "selected_units": existing_job.get("selected_units", []),
+            "skipped_units": existing_job.get("skipped_units", []),
             "next_unit": audit["next_unit"],
             "highest_completed": audit["highest_completed"],
             "missing_in_between": audit["missing_in_between"],
@@ -448,6 +453,28 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
 
+    # Parse & validate custom chapter selection & skipped chapters before mutating DB/starting worker
+    total_units_int = int(job["total_units"])
+    selected_units: list[int] = []
+    if payload.chapter_selection is not None and payload.chapter_selection.strip():
+        try:
+            selected_units = parse_chapter_selection(payload.chapter_selection, total_units_int)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        target = len(selected_units)
+    else:
+        target = payload.target_units if payload.target_units is not None else total_units_int
+
+    skipped_units: Optional[list[int]] = None
+    if payload.skip_chapters is not None:
+        if payload.skip_chapters.strip():
+            try:
+                skipped_units = parse_chapter_selection(payload.skip_chapters, total_units_int)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Mục bỏ qua không hợp lệ: {exc}") from exc
+        else:
+            skipped_units = []
+
     effective_notes = (
         payload.custom_notes.strip()
         if payload.custom_notes is not None
@@ -465,22 +492,26 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
                 job_id,
             ),
         )
+    if skipped_units is not None:
+        storage.update_job_status(job_id, skipped_units=skipped_units)
 
-    # Re-queue failed, interrupted, and broken/empty completed chapters before starting
+    # Re-queue failed, interrupted, and broken/empty completed chapters before starting (skipping skipped_units)
     if not worker_manager.is_running(job_id):
         storage.requeue_problem_chapters(job_id, include_translating=True)
 
-    target = payload.target_units if payload.target_units is not None else int(job["total_units"])
     worker_manager.start_job(
         job_id,
         resolved_key,
         new_target_units=target,
+        selected_units=selected_units,
+        skipped_units=skipped_units,
         provider=provider,
         model=model,
         base_url=base_url,
         model_preset=model_spec["id"],
     )
-    return {"ok": True, "job_id": job_id}
+    effective_skipped = skipped_units if skipped_units is not None else list(job.get("skipped_units") or [])
+    return {"ok": True, "job_id": job_id, "selected_units": selected_units, "skipped_units": effective_skipped}
 
 
 @app.post("/api/jobs/{job_id}/pause")

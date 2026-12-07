@@ -9,7 +9,7 @@ from typing import Dict, Optional
 from app.config import get_max_chunk_chars, resolve_model_preset
 from app.prompt_profiles import get_prompt_profile
 from app.splitter import split_long_chapter_for_llm
-from app.storage import JobStorage
+from app.storage import JobStorage, format_unit_ranges
 from app.translator import (
     _CJK_LANG_RE,
     merge_glossary,
@@ -67,6 +67,8 @@ class TranslationWorkerManager:
         api_key: str,
         *,
         new_target_units: Optional[int] = None,
+        selected_units: Optional[list[int]] = None,
+        skipped_units: Optional[list[int]] = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
         base_url: Optional[str] = None,
@@ -89,7 +91,17 @@ class TranslationWorkerManager:
                 raise KeyError(f"Không tìm thấy tác vụ {job_id}")
 
             updates: dict = {"status": "running", "error_message": "", "status_message": "Đang khởi động luồng dịch...", "started_at": _utc_now(), "finished_at": ""}
-            if new_target_units is not None:
+            if skipped_units is not None:
+                cleaned_skip = sorted({int(u) for u in skipped_units if 1 <= int(u) <= int(job["total_units"])})
+                updates["skipped_units"] = cleaned_skip
+            if selected_units is not None:
+                cleaned_sel = sorted({int(u) for u in selected_units if 1 <= int(u) <= int(job["total_units"])})
+                updates["selected_units"] = cleaned_sel
+                if cleaned_sel:
+                    updates["target_units"] = len(cleaned_sel)
+                elif new_target_units is not None:
+                    updates["target_units"] = max(1, min(int(new_target_units), int(job["total_units"])))
+            elif new_target_units is not None:
                 clamped = max(1, min(int(new_target_units), int(job["total_units"])))
                 updates["target_units"] = clamped
             if provider:
@@ -149,7 +161,59 @@ class TranslationWorkerManager:
             max_chunk_chars = get_max_chunk_chars(source_lang, model_spec)
             glossary = dict(job.get("glossary") or {})
             target_units = int(job["target_units"])
+            selected_list = [int(u) for u in (job.get("selected_units") or [])]
+            selected_set: Optional[set[int]] = set(selected_list) if selected_list else None
+            skipped_list = [int(u) for u in (job.get("skipped_units") or [])]
+            skipped_set: set[int] = set(skipped_list)
+            range_label = format_unit_ranges(selected_list) if selected_list else ""
+            skip_label = format_unit_ranges(skipped_list) if skipped_list else ""
             custom_notes = str(job.get("custom_notes") or "")
+
+            chapters = self.storage.get_chapters(job_id, only_completed=False)
+            base_chapters = [
+                ch
+                for ch in chapters
+                if (int(ch["unit_index"]) in selected_set if selected_set is not None else int(ch["unit_index"]) <= target_units)
+            ]
+            skipped_in_scope = [int(ch["unit_index"]) for ch in base_chapters if int(ch["unit_index"]) in skipped_set]
+            target_chapters = [ch for ch in base_chapters if int(ch["unit_index"]) not in skipped_set]
+            already_done_indices = [int(ch["unit_index"]) for ch in target_chapters if ch["status"] == "completed"]
+            pending_chapters = [ch for ch in target_chapters if ch["status"] != "completed"]
+            done_in_target = len(already_done_indices)
+            target_total = len(target_chapters)
+
+            if not pending_chapters:
+                completed_count = self.storage.recount_completed(job_id)
+                if target_total == 0:
+                    done_msg = f"Tất cả mục trong phạm vi đều nằm trong danh sách bỏ qua ({skip_label})."
+                elif selected_set is not None:
+                    done_msg = f"Tất cả {target_total} mục cần dịch ({format_unit_ranges([int(c['unit_index']) for c in target_chapters])}) đều đã được dịch trước đó — không dịch lại."
+                elif skipped_in_scope:
+                    done_msg = f"Hoàn tất! Đã dịch đủ {done_in_target}/{target_total} mục (bỏ qua: {format_unit_ranges(skipped_in_scope)})."
+                else:
+                    done_msg = f"Hoàn tất! Tất cả {target_total} mục đã được dịch trước đó."
+                self.storage.update_job_status(
+                    job_id,
+                    status="completed",
+                    completed_units=completed_count,
+                    finished_at=_utc_now(),
+                    status_message=done_msg,
+                )
+                return
+
+            skip_notes: list[str] = []
+            if already_done_indices:
+                skip_notes.append(f"đã dịch {len(already_done_indices)} mục ({format_unit_ranges(already_done_indices)})")
+            if skipped_in_scope:
+                skip_notes.append(f"bỏ qua {len(skipped_in_scope)} mục ({format_unit_ranges(skipped_in_scope)})")
+            if skip_notes and (selected_set is not None or skipped_in_scope):
+                self.storage.update_job_status(
+                    job_id,
+                    status="running",
+                    status_message=(
+                        f"Giữ nguyên {'; '.join(skip_notes)} — chuẩn bị dịch {len(pending_chapters)} mục còn lại..."
+                    ),
+                )
 
             if not job.get("title_translated"):
                 if stop_event.is_set():
@@ -159,7 +223,11 @@ class TranslationWorkerManager:
                         status="paused",
                         completed_units=completed_count,
                         finished_at=_utc_now(),
-                        status_message=f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch).",
+                        status_message=(
+                            f"Đã tạm dừng ({done_in_target}/{target_total} mục đã chọn hoàn tất)."
+                            if selected_set is not None
+                            else f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch)."
+                        ),
                     )
                     return
 
@@ -196,15 +264,8 @@ class TranslationWorkerManager:
                 job["title"] = tr_book_title
                 job["author"] = tr_author
 
-            chapters = self.storage.get_chapters(job_id, only_completed=False)
-
-            for ch in chapters:
+            for ch in pending_chapters:
                 unit_idx = int(ch["unit_index"])
-                if unit_idx > target_units:
-                    break
-
-                if ch["status"] == "completed":
-                    continue
 
                 if stop_event.is_set():
                     completed_count = self.storage.recount_completed(job_id)
@@ -213,7 +274,11 @@ class TranslationWorkerManager:
                         status="paused",
                         completed_units=completed_count,
                         finished_at=_utc_now(),
-                        status_message=f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch).",
+                        status_message=(
+                            f"Đã tạm dừng ({done_in_target}/{target_total} mục đã chọn hoàn tất)."
+                            if selected_set is not None
+                            else f"Đã tạm dừng ({completed_count}/{target_units} mục đã dịch)."
+                        ),
                     )
                     return
 
@@ -222,7 +287,11 @@ class TranslationWorkerManager:
                     job_id,
                     current_unit=unit_idx,
                     status="running",
-                    status_message=f"Đang dịch {ch['title']} ({unit_idx}/{target_units})...",
+                    status_message=(
+                        f"Đang dịch mục {unit_idx}: {ch['title']} ({done_in_target + 1}/{target_total} mục đã chọn)..."
+                        if selected_set is not None
+                        else f"Đang dịch {ch['title']} ({unit_idx}/{target_units})..."
+                    ),
                 )
 
                 sub_chunks = split_long_chapter_for_llm(ch["source_text"], max_chars=max_chunk_chars)
@@ -394,12 +463,21 @@ class TranslationWorkerManager:
                             (translated_title, job_id, unit_idx),
                         )
 
+                done_in_target += 1
                 completed_count = self.storage.recount_completed(job_id)
                 self.storage.update_job_status(
                     job_id,
                     completed_units=completed_count,
                     glossary=glossary,
-                    status_message=f"Đã hoàn thành {completed_count}/{target_units}: {translated_title}",
+                    status_message=(
+                        f"Đã hoàn thành {done_in_target}/{target_total} mục cần dịch ({range_label}): {translated_title}"
+                        if selected_set is not None
+                        else (
+                            f"Đã hoàn thành {done_in_target}/{target_total} mục (bỏ qua {format_unit_ranges(skipped_in_scope)}): {translated_title}"
+                            if skipped_in_scope
+                            else f"Đã hoàn thành {completed_count}/{target_units}: {translated_title}"
+                        )
+                    ),
                 )
 
             completed_count = self.storage.recount_completed(job_id)
@@ -408,7 +486,15 @@ class TranslationWorkerManager:
                 status="completed",
                 completed_units=completed_count,
                 finished_at=_utc_now(),
-                status_message=f"Hoàn tất! Đã dịch xong {completed_count}/{target_units} mục.",
+                status_message=(
+                    f"Hoàn tất! Đã dịch xong {done_in_target}/{target_total} mục đã chọn ({range_label})."
+                    if selected_set is not None
+                    else (
+                        f"Hoàn tất! Đã dịch xong {done_in_target}/{target_total} mục (đã bỏ qua {format_unit_ranges(skipped_in_scope)})."
+                        if skipped_in_scope
+                        else f"Hoàn tất! Đã dịch xong {completed_count}/{target_units} mục."
+                    )
+                ),
             )
 
         except InterruptedError:
@@ -420,12 +506,19 @@ class TranslationWorkerManager:
                     if ch["status"] == "translating":
                         self.storage.update_chapter(job_id, int(ch["unit_index"]), status="pending")
                 completed_count = self.storage.recount_completed(job_id)
+                sel = job.get("selected_units") or []
+                sel_done = int(job.get("selected_completed_units") or 0)
+                pause_msg = (
+                    f"Đã tạm dừng ({sel_done}/{len(sel)} mục đã chọn hoàn tất)."
+                    if sel
+                    else f"Đã tạm dừng ({completed_count}/{job['target_units']} mục đã dịch)."
+                )
                 self.storage.update_job_status(
                     job_id,
                     status="paused",
                     completed_units=completed_count,
                     finished_at=_utc_now(),
-                    status_message=f"Đã tạm dừng ({completed_count}/{job['target_units']} mục đã dịch).",
+                    status_message=pause_msg,
                 )
         except Exception as exc:
             for ch in self.storage.get_chapters(job_id):

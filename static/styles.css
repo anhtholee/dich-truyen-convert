@@ -160,6 +160,29 @@ select:focus {
   color: #1e3a5f;
 }
 
+.range-summary {
+  background: #f2f6fc;
+  border: 1px solid #d4e2f8;
+  border-radius: 6px;
+  padding: 8px 11px;
+  margin-top: -4px;
+  margin-bottom: 12px;
+  font-size: 0.86rem;
+  color: #1e3a5f;
+}
+
+.range-summary.is-error {
+  background: #fff1f2;
+  border-color: #fecdd3;
+  color: #b42318;
+}
+
+.range-summary.is-done {
+  background: #ecfdf3;
+  border-color: #abefc6;
+  color: #067647;
+}
+
 .grid-2 {
   display: grid;
   grid-template-columns: 1fr 1fr;
