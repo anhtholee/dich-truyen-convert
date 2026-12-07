@@ -489,6 +489,82 @@
     });
   }
 
+  function setFileTabLocked(locked) {
+    const isLocked = Boolean(locked);
+    const controls = [
+      els.fileInput,
+      els.modelPresetSelect,
+      els.sourceLangSelect,
+      els.genreSelect,
+      els.filePolishSelect,
+      els.rangeModeSelect,
+      els.unitCountInput,
+      els.customRangeInput,
+      els.skipChaptersInput,
+      els.footnotesCheckbox,
+      els.fileCustomNotesInput,
+      els.clearHistoryBtn,
+    ];
+    controls.forEach((el) => {
+      if (el) el.disabled = isLocked;
+    });
+    if (els.historyList) {
+      els.historyList.querySelectorAll("button").forEach((btn) => {
+        btn.disabled = isLocked;
+      });
+    }
+    document.querySelectorAll(".btn-download").forEach((a) => {
+      a.classList.toggle("is-locked", isLocked);
+      if (isLocked) {
+        a.setAttribute("aria-disabled", "true");
+        a.setAttribute("tabindex", "-1");
+      } else {
+        a.removeAttribute("aria-disabled");
+        a.removeAttribute("tabindex");
+      }
+    });
+    if (isLocked) {
+      [els.startBtn, els.resumeBtn, els.translateAllBtn, els.resetBtn, els.refreshPreviewBtn].forEach((btn) => {
+        if (btn) btn.disabled = true;
+      });
+    } else {
+      [els.resumeBtn, els.translateAllBtn, els.resetBtn].forEach((btn) => {
+        if (btn) btn.disabled = false;
+      });
+    }
+  }
+
+  function setTextTabLocked(locked) {
+    const isLocked = Boolean(locked);
+    const controls = [
+      els.textModelPresetSelect,
+      els.textSourceLangSelect,
+      els.textGenreSelect,
+      els.textPolishSelect,
+      els.textFootnotesCheckbox,
+      els.textCustomNotesInput,
+      els.textSourceInput,
+      els.textClearBtn,
+      els.textTranslateBtn,
+      els.textCopyBtn,
+      els.textDownloadBtn,
+    ];
+    controls.forEach((el) => {
+      if (el) el.disabled = isLocked;
+    });
+    if (els.textCancelBtn) {
+      els.textCancelBtn.disabled = false;
+    }
+  }
+
+  document.querySelectorAll(".btn-download").forEach((a) => {
+    a.addEventListener("click", (e) => {
+      if (activeJobRunning || a.classList.contains("is-locked")) {
+        e.preventDefault();
+      }
+    });
+  });
+
   function refreshPdfPreview(jobId) {
     els.pdfPreviewWrap.classList.remove("hidden");
     els.previewHint.textContent = "Đang tạo bản xem PDF...";
@@ -590,15 +666,7 @@
       }
       els.errorBox.classList.remove("hidden");
     } else {
-      const skipParsed = getSkippedUnitsParsed();
-    if (!skipParsed.ok) {
-      updateRangeSelectionPreview();
-      alert(`Mục bỏ qua không hợp lệ: ${skipParsed.error}`);
-      return;
-    }
-    const skipChapters = els.skipChaptersInput ? els.skipChaptersInput.value.trim() : "";
-
-    clearErrorBox();
+      clearErrorBox();
     }
 
     const gaps = (data.audit && data.audit.missing_in_between) || [];
@@ -629,6 +697,12 @@
     updateRangeSelectionPreview();
 
     els.refreshPreviewBtn.disabled = running;
+    if (running) {
+      setFileTabLocked(true);
+    } else {
+      setFileTabLocked(false);
+      syncFileModelCapabilities();
+    }
     if (done > 0) {
       els.outputCard.classList.remove("hidden");
       updateDownloadLinks(job.id);
@@ -636,7 +710,7 @@
         els.pdfPreviewWrap.classList.add("hidden");
         els.pdfPreviewFrame.removeAttribute("src");
         els.previewHint.textContent =
-          "Xem trước PDF tạm tắt khi đang dịch (bạn vẫn có thể tải file hoặc xem trước sau khi tạm dừng/hoàn thành).";
+          "Xem trước PDF và tải file tạm khóa trong khi đang dịch (bạn vẫn có thể xem trước hoặc tải sau khi tạm dừng/hoàn thành).";
       } else if (done <= AUTO_PREVIEW_MAX_CHAPTERS) {
         if (done !== lastPreviewCompleted) {
           lastPreviewCompleted = done;
@@ -724,8 +798,11 @@
     appendActivity("Bắt đầu / tiếp tục phiên dịch...");
     startElapsedTimer(null);
 
-    els.startBtn.disabled = true;
-    els.refreshPreviewBtn.disabled = true;
+    activeJobRunning = true;
+    setFileTabLocked(true);
+    els.pauseBtn.classList.remove("hidden");
+    els.pauseBtn.disabled = false;
+    els.pauseBtn.textContent = "Tạm dừng";
     els.pdfPreviewWrap.classList.add("hidden");
     els.pdfPreviewFrame.removeAttribute("src");
     els.resumeBtn.classList.add("hidden");
@@ -751,7 +828,9 @@
       const body = await res.json();
       if (!res.ok) {
         alert(body.detail || "Không thể bắt đầu dịch.");
-        els.startBtn.disabled = false;
+        activeJobRunning = false;
+        setFileTabLocked(false);
+        syncFileModelCapabilities();
         await pollJob();
         return;
       }
@@ -759,7 +838,9 @@
       startPolling();
     } catch (err) {
       alert("Lỗi kết nối server: " + err.message);
-      els.startBtn.disabled = false;
+      activeJobRunning = false;
+      setFileTabLocked(false);
+      syncFileModelCapabilities();
     }
   }
 
@@ -799,7 +880,9 @@
         openBtn.type = "button";
         openBtn.className = "btn btn-small btn-outline";
         openBtn.textContent = "Mở";
+        openBtn.disabled = activeJobRunning;
         openBtn.onclick = async () => {
+          if (activeJobRunning) return;
           lastPreviewCompleted = -1;
           const r = await fetch(`/api/jobs/${j.id}`);
           if (r.ok) {
@@ -853,9 +936,11 @@
         dismissBtn.type = "button";
         dismissBtn.className = "btn btn-small btn-outline btn-icon-close";
         dismissBtn.textContent = "×";
+        dismissBtn.disabled = activeJobRunning;
         dismissBtn.title = "Xóa khỏi danh sách gần đây (dữ liệu đã dịch vẫn được lưu trong CSDL)";
         dismissBtn.setAttribute("aria-label", `Xóa ${j.title} khỏi danh sách gần đây`);
         dismissBtn.onclick = async () => {
+          if (activeJobRunning) return;
           dismissBtn.disabled = true;
           try {
             const r = await fetch(`/api/jobs/${j.id}/hide`, { method: "POST" });
@@ -1036,13 +1121,14 @@
     if (els.startBtn) {
       els.startBtn.disabled = !activeJobId || !compatible || activeJobRunning || !isRangeSelectionValid();
     }
-    if (els.resumeBtn) els.resumeBtn.disabled = !compatible || !isRangeSelectionValid();
-    if (els.translateAllBtn) els.translateAllBtn.disabled = !compatible;
+    if (els.resumeBtn) els.resumeBtn.disabled = activeJobRunning || !compatible || !isRangeSelectionValid();
+    if (els.translateAllBtn) els.translateAllBtn.disabled = activeJobRunning || !compatible;
+    if (activeJobRunning) setFileTabLocked(true);
     return compatible;
   }
 
   function syncTextModelCapabilities() {
-    return syncModelCapabilities({
+    const res = syncModelCapabilities({
       modelSelect: els.textModelPresetSelect,
       langSelect: els.textSourceLangSelect,
       genreField: els.textGenreField,
@@ -1057,6 +1143,8 @@
       notesWarnEl: els.textNotesFormatWarning,
       autoTextSample: els.textSourceInput ? els.textSourceInput.value : "",
     });
+    if (textTranslateAbortController) setTextTabLocked(true);
+    return res;
   }
 
   function setNotesBox(detailsEl, textareaEl, value) {
@@ -1619,7 +1707,7 @@
       showTextError("");
       if (els.textErrorBox) els.textErrorBox.dataset.limitError = "0";
       textTranslateAbortController = new AbortController();
-      els.textTranslateBtn.disabled = true;
+      setTextTabLocked(true);
       els.textTranslateBtn.textContent = "Đang dịch...";
       if (els.textCancelBtn) els.textCancelBtn.classList.remove("hidden");
       if (els.textOutputMeta) els.textOutputMeta.textContent = "Đang gửi tới AI và xử lý bản dịch...";
@@ -1648,8 +1736,10 @@
         }
         const hasAny = Boolean(combined.trim());
         textTranslationState.translatedText = combined;
-        if (els.textCopyBtn) els.textCopyBtn.disabled = !hasAny;
-        if (els.textDownloadBtn) els.textDownloadBtn.disabled = !hasAny;
+        if (!textTranslateAbortController) {
+          if (els.textCopyBtn) els.textCopyBtn.disabled = !hasAny;
+          if (els.textDownloadBtn) els.textDownloadBtn.disabled = !hasAny;
+        }
       }
 
       function handleStreamEvent(ev) {
@@ -1818,6 +1908,10 @@
         }
       } finally {
         textTranslateAbortController = null;
+        setTextTabLocked(false);
+        const hasTranslated = Boolean((textTranslationState.translatedText || "").trim());
+        if (els.textCopyBtn) els.textCopyBtn.disabled = !hasTranslated;
+        if (els.textDownloadBtn) els.textDownloadBtn.disabled = !hasTranslated;
         els.textTranslateBtn.textContent = "Dịch văn bản";
         if (els.textCancelBtn) els.textCancelBtn.classList.add("hidden");
         updateTextInputMetrics();

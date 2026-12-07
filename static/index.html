@@ -1,198 +1,203 @@
 <!DOCTYPE html>
 <html lang="vi">
+
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Dịch Truyện convert • Trung • Anh</title>
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=18" />
 </head>
+
 <body>
   <main id="appContainer" class="container">
     <header class="header">
       <h1>Dịch Truyện</h1>
-      <p class="subtitle">Dịch mượt tiểu thuyết Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh sang tiếng Việt chuẩn văn học, giữ mạch văn và xưng hô nhất quán.</p>
+      <p class="subtitle">Dịch mượt tiểu thuyết Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh sang tiếng Việt chuẩn văn
+        học, giữ mạch văn và xưng hô nhất quán.</p>
     </header>
 
     <nav class="tab-bar" role="tablist" aria-label="Chế độ dịch">
-      <button id="tabBtnFile" type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="file">Dịch File Truyện</button>
-      <button id="tabBtnText" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="text">Dịch Văn Bản</button>
+      <button id="tabBtnFile" type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="file">Dịch
+        File Truyện</button>
+      <button id="tabBtnText" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="text">Dịch Văn
+        Bản</button>
     </nav>
 
     <div id="fileTabPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnFile">
-    <!-- 1. Tải file & Cấu hình -->
-    <section class="card">
-      <div class="section-title">1. Chọn file truyện &amp; Cấu hình dịch</div>
-
-      <div class="field">
-        <label for="fileInput">File truyện gốc (PDF, EPUB, PRC, DOC, DOCX, TXT) <span class="muted">(Bắt buộc *)</span></label>
-        <div class="file-row">
-          <input id="fileInput" type="file" accept=".pdf,.epub,.prc,.mobi,.doc,.docx,.txt" />
-          <span id="inspectStatus" class="muted"></span>
-        </div>
-      </div>
-
-      <div id="fileSummary" class="file-summary hidden">
-        <div class="summary-title-row">
-          <strong id="bookTitle"></strong>
-          <span id="fileNameMeta" class="muted file-name-meta"></span>
-        </div>
-        <div id="fileStats" class="file-stats"></div>
-        <div id="splitInfo" class="muted"></div>
-      </div>
-
-      <div class="grid-3">
-        <div class="field">
-          <label for="modelPresetSelect">Mô hình dịch</label>
-          <select id="modelPresetSelect"></select>
-        </div>
+      <!-- 1. Tải file & Cấu hình -->
+      <section class="card">
+        <div class="section-title">1. Chọn file truyện &amp; Cấu hình dịch</div>
 
         <div class="field">
-          <label for="sourceLangSelect">Ngôn ngữ gốc <span class="muted">(Tự nhận diện khi tải file)</span></label>
-          <select id="sourceLangSelect"></select>
+          <label for="fileInput">File truyện gốc (PDF, EPUB, PRC, DOC, DOCX, TXT) <span class="muted">(Bắt buộc
+              *)</span></label>
+          <div class="file-row">
+            <input id="fileInput" type="file" accept=".pdf,.epub,.prc,.mobi,.doc,.docx,.txt" />
+            <span id="inspectStatus" class="muted"></span>
+          </div>
         </div>
 
-        <div class="field" id="fileGenreField">
-          <label for="genreSelect">Thể loại / Văn phong <span class="muted">(Tùy chọn)</span></label>
-          <select id="genreSelect"></select>
+        <div id="fileSummary" class="file-summary hidden">
+          <div class="summary-title-row">
+            <strong id="bookTitle"></strong>
+            <span id="fileNameMeta" class="muted file-name-meta"></span>
+          </div>
+          <div id="fileStats" class="file-stats"></div>
+          <div id="splitInfo" class="muted"></div>
         </div>
-      </div>
 
-      <div id="filePolishField" class="field hidden">
-        <label for="filePolishSelect">Nhuận sắc &amp; chỉnh xưng hô (Pass 2) <span class="muted">(Tùy chọn cho Hunyuan MT)</span></label>
-        <select id="filePolishSelect">
-          <option value="">Tắt (chỉ 1 bước HY-MT1.5 — nhanh nhất)</option>
-          <option value="gemma3_4b">Gemma 3 4B — Ollama Local (chỉnh xưng hô &amp; mượt văn)</option>
-          <option value="gemma4_e2b">Gemma 4 E2B — Ollama Local (nhẹ, chỉnh xưng hô &amp; mượt văn)</option>
-          <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)</option>
-          <option value="gemma4_12b">Gemma 4 12B — Ollama Local (chất lượng cao, khuyên dùng GPU, chỉnh xưng hô &amp; mượt văn)</option>
-          <option value="default">Gemini — Cloud (nhanh &amp; chỉnh xưng hô chuẩn nhất)</option>
-        </select>
-      </div>
+        <div class="grid-3">
+          <div class="field">
+            <label for="modelPresetSelect">Mô hình dịch</label>
+            <select id="modelPresetSelect"></select>
+          </div>
 
-      <div id="fileModelHint" class="model-hint muted hidden"></div>
-      <div id="fileCompatWarning" class="warning-box hidden"></div>
+          <div class="field">
+            <label for="sourceLangSelect">Ngôn ngữ gốc <span class="muted">(Tự nhận diện khi tải file)</span></label>
+            <select id="sourceLangSelect"></select>
+          </div>
 
-      <div class="grid-2">
-        <div class="field">
-          <label for="rangeModeSelect">Phạm vi dịch <span class="muted">(Tùy chọn)</span></label>
-          <select id="rangeModeSelect">
-            <option value="all">Toàn bộ truyện</option>
-            <option value="partial">Thử nghiệm N mục đầu</option>
-            <option value="custom">Chọn chương/mục cụ thể (VD: 1-3, 5, 6, 7)</option>
+          <div class="field" id="fileGenreField">
+            <label for="genreSelect">Thể loại / Văn phong <span class="muted">(Tùy chọn)</span></label>
+            <select id="genreSelect"></select>
+          </div>
+        </div>
+
+        <div id="filePolishField" class="field hidden">
+          <label for="filePolishSelect">Nhuận sắc &amp; chỉnh xưng hô (Pass 2) <span class="muted">(Tùy chọn cho Hunyuan
+              MT)</span></label>
+          <select id="filePolishSelect">
+            <option value="">Tắt (chỉ 1 bước HY-MT1.5 — nhanh nhất)</option>
+            <option value="gemma4_e2b">Gemma 4 E2B — Ollama Local (nhẹ, chỉnh xưng hô &amp; mượt văn)</option>
+            <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)
+            </option>
+            <option value="default">Gemini — Cloud (nhanh &amp; chỉnh xưng hô chuẩn nhất)</option>
           </select>
         </div>
 
-        <div class="field" id="unitCountField">
-          <label for="unitCountInput" id="unitCountLabel">Số lượng chương/phần đầu</label>
-          <input id="unitCountInput" type="number" min="1" value="3" />
+        <div id="fileModelHint" class="model-hint muted hidden"></div>
+        <div id="fileCompatWarning" class="warning-box hidden"></div>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="rangeModeSelect">Phạm vi dịch <span class="muted">(Tùy chọn)</span></label>
+            <select id="rangeModeSelect">
+              <option value="all">Toàn bộ truyện</option>
+              <option value="partial">Thử nghiệm N mục đầu</option>
+              <option value="custom">Chọn chương/mục cụ thể (VD: 1-3, 5, 6, 7)</option>
+            </select>
+          </div>
+
+          <div class="field" id="unitCountField">
+            <label for="unitCountInput" id="unitCountLabel">Số lượng chương/phần đầu</label>
+            <input id="unitCountInput" type="number" min="1" value="3" />
+          </div>
+
+          <div class="field hidden" id="customRangeField">
+            <label for="customRangeInput" id="customRangeLabel">Danh sách chương/phần cần dịch</label>
+            <input id="customRangeInput" type="text" placeholder="VD: 1-3, 5, 6, 7 hoặc 4" />
+          </div>
         </div>
 
-        <div class="field hidden" id="customRangeField">
-          <label for="customRangeInput" id="customRangeLabel">Danh sách chương/phần cần dịch</label>
-          <input id="customRangeInput" type="text" placeholder="VD: 1-3, 5, 6, 7 hoặc 4" />
+        <div class="field" id="skipChaptersField">
+          <label for="skipChaptersInput" id="skipChaptersLabel">Bỏ qua chương/mục <span class="muted">(Tùy chọn — vẫn bỏ
+              qua khi chạy 'Dịch toàn bộ truyện')</span></label>
+          <input id="skipChaptersInput" type="text" placeholder="VD: 1-2, 10 (để trống nếu không bỏ qua mục nào)" />
         </div>
-      </div>
 
-      <div class="field" id="skipChaptersField">
-        <label for="skipChaptersInput" id="skipChaptersLabel">Bỏ qua chương/mục <span class="muted">(Tùy chọn — vẫn bỏ qua khi chạy 'Dịch toàn bộ truyện')</span></label>
-        <input id="skipChaptersInput" type="text" placeholder="VD: 1-2, 10 (để trống nếu không bỏ qua mục nào)" />
-      </div>
+        <div id="customRangeSummary" class="range-summary hidden"></div>
 
-      <div id="customRangeSummary" class="range-summary hidden"></div>
+        <details id="fileNotesDetails" class="notes-collapsible">
+          <summary class="notes-summary">Tên nhân vật &amp; Ghi chú bắt buộc <span class="muted">(Tùy chọn)</span>
+          </summary>
+          <div class="notes-body">
+            <textarea id="fileCustomNotesInput" class="notes-textarea" rows="3"
+              placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng (VD: Giữ nguyên tên riêng phương Tây, gọi sư phụ là Sư tôn)..."></textarea>
+            <div id="fileNotesFormatWarning" class="notes-format-warning hidden"></div>
+          </div>
+        </details>
 
-      <details id="fileNotesDetails" class="notes-collapsible">
-        <summary class="notes-summary">Tên nhân vật &amp; Ghi chú bắt buộc <span class="muted">(Tùy chọn)</span></summary>
-        <div class="notes-body">
-          <textarea
-            id="fileCustomNotesInput"
-            class="notes-textarea"
-            rows="3"
-            placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng (VD: Giữ nguyên tên riêng phương Tây, gọi sư phụ là Sư tôn)..."
-          ></textarea>
-          <div id="fileNotesFormatWarning" class="notes-format-warning hidden"></div>
+        <div class="row-between">
+          <label class="checkbox-label" id="fileFootnotesLabel">
+            <input id="footnotesCheckbox" type="checkbox" checked />
+            <span>Kèm Chú giải (Footnotes) thuật ngữ/điển cố cuối mỗi chương</span>
+          </label>
+
+          <div class="actions">
+            <button id="startBtn" class="btn btn-primary" disabled>Bắt đầu dịch</button>
+          </div>
         </div>
-      </details>
+      </section>
 
-      <div class="row-between">
-        <label class="checkbox-label" id="fileFootnotesLabel">
-          <input id="footnotesCheckbox" type="checkbox" checked />
-          <span>Kèm Chú giải (Footnotes) thuật ngữ/điển cố cuối mỗi chương</span>
-        </label>
-
-        <div class="actions">
-          <button id="startBtn" class="btn btn-primary" disabled>Bắt đầu dịch</button>
+      <!-- 2. Thanh tiến độ & Điều khiển -->
+      <section id="progressCard" class="card hidden">
+        <div class="row-between">
+          <div class="section-title">2. Tiến độ dịch</div>
+          <span id="statusBadge" class="badge">Đang chờ</span>
         </div>
-      </div>
-    </section>
 
-    <!-- 2. Thanh tiến độ & Điều khiển -->
-    <section id="progressCard" class="card hidden">
-      <div class="row-between">
-        <div class="section-title">2. Tiến độ dịch</div>
-        <span id="statusBadge" class="badge">Đang chờ</span>
-      </div>
-
-      <div class="progress-wrap">
-        <div class="progress-bar">
-          <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+        <div class="progress-wrap">
+          <div class="progress-bar">
+            <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <span id="progressPercent" class="progress-percent">0%</span>
         </div>
-        <span id="progressPercent" class="progress-percent">0%</span>
-      </div>
 
-      <div class="row-between progress-meta">
-        <span id="statusMessage" class="muted">Đang chuẩn bị...</span>
-        <span id="unitCounter" class="muted">0 / 0</span>
-      </div>
-      <div class="row-between progress-meta">
-        <span id="elapsedTime" class="muted"></span>
-        <span id="lastUpdated" class="muted"></span>
-      </div>
-
-      <div id="gapNotice" class="warning-box hidden"></div>
-      <div id="errorBox" class="error-box hidden"></div>
-      <ul id="activityLog" class="activity-log hidden"></ul>
-
-      <div class="actions-row">
-        <button id="pauseBtn" class="btn btn-secondary hidden">Tạm dừng</button>
-        <button id="resumeBtn" class="btn btn-primary hidden">Tiếp tục dịch</button>
-        <button id="translateAllBtn" class="btn btn-outline hidden">Dịch tiếp toàn bộ truyện</button>
-        <button id="resetBtn" class="btn btn-outline hidden">Đặt lại tiến độ</button>
-      </div>
-    </section>
-
-    <!-- 3. Xem trước PDF & Tải về -->
-    <section id="outputCard" class="card hidden">
-      <div class="row-between">
-        <div class="section-title">3. Đọc trực tiếp &amp; Tải về</div>
-        <div class="preview-actions">
-          <span id="previewHint" class="muted preview-hint"></span>
-          <button id="refreshPreviewBtn" class="btn btn-small btn-outline">Cập nhật bản xem PDF</button>
+        <div class="row-between progress-meta">
+          <span id="statusMessage" class="muted">Đang chuẩn bị...</span>
+          <span id="unitCounter" class="muted">0 / 0</span>
         </div>
-      </div>
+        <div class="row-between progress-meta">
+          <span id="elapsedTime" class="muted"></span>
+          <span id="lastUpdated" class="muted"></span>
+        </div>
 
-      <div class="download-bar">
-        <span class="muted">Tải bản dịch:</span>
-        <a class="btn btn-download" data-fmt="pdf" target="_blank">PDF</a>
-        <a class="btn btn-download" data-fmt="epub" target="_blank">EPUB</a>
-        <a class="btn btn-download" data-fmt="html" target="_blank">HTML</a>
-        <a class="btn btn-download" data-fmt="docx" target="_blank">DOCX</a>
-        <a class="btn btn-download" data-fmt="prc" target="_blank">PRC</a>
-        <a class="btn btn-download" data-fmt="txt" target="_blank">TXT</a>
-      </div>
+        <div id="gapNotice" class="warning-box hidden"></div>
+        <div id="errorBox" class="error-box hidden"></div>
+        <ul id="activityLog" class="activity-log hidden"></ul>
 
-      <div id="pdfPreviewWrap" class="pdf-viewer-wrap">
-        <iframe id="pdfPreviewFrame" title="Xem trước bản dịch PDF"></iframe>
-      </div>
-    </section>
+        <div class="actions-row">
+          <button id="pauseBtn" class="btn btn-secondary hidden">Tạm dừng</button>
+          <button id="resumeBtn" class="btn btn-primary hidden">Tiếp tục dịch</button>
+          <button id="translateAllBtn" class="btn btn-outline hidden">Dịch tiếp toàn bộ truyện</button>
+          <button id="resetBtn" class="btn btn-outline hidden">Đặt lại tiến độ</button>
+        </div>
+      </section>
 
-    <!-- Tác vụ gần đây (để khôi phục khi mở lại trình duyệt) -->
-    <section id="historyCard" class="card hidden">
-      <div class="row-between history-header">
-        <div class="section-title">Phiên dịch gần đây</div>
-        <button id="clearHistoryBtn" type="button" class="btn btn-small btn-outline btn-danger-outline" title="Xóa toàn bộ danh sách hiển thị (dữ liệu đã dịch vẫn được lưu trong CSDL)">Xóa tất cả</button>
-      </div>
-      <ul id="historyList" class="history-list"></ul>
-    </section>
+      <!-- 3. Xem trước PDF & Tải về -->
+      <section id="outputCard" class="card hidden">
+        <div class="row-between">
+          <div class="section-title">3. Đọc trực tiếp &amp; Tải về</div>
+          <div class="preview-actions">
+            <span id="previewHint" class="muted preview-hint"></span>
+            <button id="refreshPreviewBtn" class="btn btn-small btn-outline">Cập nhật bản xem PDF</button>
+          </div>
+        </div>
+
+        <div class="download-bar">
+          <span class="muted">Tải bản dịch:</span>
+          <a class="btn btn-download" data-fmt="pdf" target="_blank">PDF</a>
+          <a class="btn btn-download" data-fmt="epub" target="_blank">EPUB</a>
+          <a class="btn btn-download" data-fmt="html" target="_blank">HTML</a>
+          <a class="btn btn-download" data-fmt="docx" target="_blank">DOCX</a>
+          <a class="btn btn-download" data-fmt="prc" target="_blank">PRC</a>
+          <a class="btn btn-download" data-fmt="txt" target="_blank">TXT</a>
+        </div>
+
+        <div id="pdfPreviewWrap" class="pdf-viewer-wrap">
+          <iframe id="pdfPreviewFrame" title="Xem trước bản dịch PDF"></iframe>
+        </div>
+      </section>
+
+      <!-- Tác vụ gần đây (để khôi phục khi mở lại trình duyệt) -->
+      <section id="historyCard" class="card hidden">
+        <div class="row-between history-header">
+          <div class="section-title">Phiên dịch gần đây</div>
+          <button id="clearHistoryBtn" type="button" class="btn btn-small btn-outline btn-danger-outline"
+            title="Xóa toàn bộ danh sách hiển thị (dữ liệu đã dịch vẫn được lưu trong CSDL)">Xóa tất cả</button>
+        </div>
+        <ul id="historyList" class="history-list"></ul>
+      </section>
     </div>
 
     <!-- Tab 2: Dịch Văn Bản trực tiếp -->
@@ -214,13 +219,13 @@
           </div>
         </div>
         <div id="textPolishField" class="field hidden">
-          <label for="textPolishSelect">Nhuận sắc &amp; chỉnh xưng hô (Pass 2) <span class="muted">(Tùy chọn cho Hunyuan MT)</span></label>
+          <label for="textPolishSelect">Nhuận sắc &amp; chỉnh xưng hô (Pass 2) <span class="muted">(Tùy chọn cho Hunyuan
+              MT)</span></label>
           <select id="textPolishSelect">
             <option value="">Tắt (chỉ 1 bước HY-MT1.5 — nhanh nhất)</option>
-            <option value="gemma3_4b">Gemma 3 4B — Ollama Local (chỉnh xưng hô &amp; mượt văn)</option>
             <option value="gemma4_e2b">Gemma 4 E2B — Ollama Local (nhẹ, chỉnh xưng hô &amp; mượt văn)</option>
-            <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)</option>
-          <option value="gemma4_12b">Gemma 4 12B — Ollama Local (chất lượng cao, khuyên dùng GPU, chỉnh xưng hô &amp; mượt văn)</option>
+            <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)
+            </option>
             <option value="default">Gemini — Cloud (nhanh &amp; chỉnh xưng hô chuẩn nhất)</option>
           </select>
         </div>
@@ -232,14 +237,11 @@
         </label>
 
         <details id="textNotesDetails" class="notes-collapsible notes-collapsible-compact">
-          <summary class="notes-summary">Tên nhân vật &amp; Ghi chú bắt buộc <span class="muted">(Tùy chọn)</span></summary>
+          <summary class="notes-summary">Tên nhân vật &amp; Ghi chú bắt buộc <span class="muted">(Tùy chọn)</span>
+          </summary>
           <div class="notes-body">
-            <textarea
-              id="textCustomNotesInput"
-              class="notes-textarea"
-              rows="3"
-              placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng cho đoạn văn này..."
-            ></textarea>
+            <textarea id="textCustomNotesInput" class="notes-textarea" rows="3"
+              placeholder="Ví dụ:&#10;林风 = Lâm Phong (nam chính, xưng Ta - Ngươi)&#10;Arthur = Arthur&#10;Hoặc ghi quy tắc riêng cho đoạn văn này..."></textarea>
             <div id="textNotesFormatWarning" class="notes-format-warning hidden"></div>
           </div>
         </details>
@@ -251,12 +253,8 @@
             <div class="section-title">Văn bản gốc</div>
             <button id="textClearBtn" type="button" class="btn btn-small btn-outline">Xóa</button>
           </div>
-          <textarea
-            id="textSourceInput"
-            class="text-input-area"
-            rows="16"
-            placeholder="Dán đoạn truyện Convert Hán Việt, Tiếng Trung gốc hoặc Tiếng Anh vào đây (tối đa 5.000 từ/ký tự Hán)..."
-          ></textarea>
+          <textarea id="textSourceInput" class="text-input-area" rows="16"
+            placeholder="Dán đoạn truyện Convert Hán Việt, Tiếng Trung gốc hoặc Tiếng Anh vào đây (tối đa 5.000 từ/ký tự Hán)..."></textarea>
           <div id="textErrorBox" class="error-box hidden"></div>
           <div class="row-between pane-footer">
             <div class="text-counter-wrap">
@@ -291,6 +289,7 @@
     </div>
   </main>
 
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
+
 </html>

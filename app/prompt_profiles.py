@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from app.config import load_skill_rules
+from app.security import sanitize_text_for_llm
 
 SOURCE_LANG_LABELS = {
     "auto": "Tự động nhận diện",
@@ -312,20 +313,26 @@ class LiteraryLLMProfile(PromptProfile):
             include_glossary=include_glossary,
         )
         parts: list[str] = []
-        if (custom_notes or "").strip():
-            parts.append(f"QUY TẮC BẮT BUỘC:\n{custom_notes.strip()}")
-        if include_glossary and (glossary_text or "").strip():
-            parts.append(f"Bảng thuật ngữ cố định:\n{glossary_text.strip()}")
-        if (previous_tail or "").strip():
-            parts.append(f"Mạch văn liền trước (chỉ nối giọng/xưng hô, KHÔNG dịch lại):\n{previous_tail.strip()[-300:]}")
-        if include_title and (title or "").strip():
-            parts.append(f"Tiêu đề: {title.strip()}")
+        clean_notes = sanitize_text_for_llm(custom_notes, escape_xml_delimiters=True).strip()
+        clean_glossary = sanitize_text_for_llm(glossary_text, escape_xml_delimiters=True).strip()
+        clean_tail = sanitize_text_for_llm(previous_tail, escape_xml_delimiters=True).strip()
+        clean_title = sanitize_text_for_llm(title, escape_xml_delimiters=True).strip()
+        clean_source = sanitize_text_for_llm(source_chunk, escape_xml_delimiters=True)
+
+        if clean_notes:
+            parts.append(f"QUY TẮC BẮT BUỘC:\n{clean_notes}")
+        if include_glossary and clean_glossary:
+            parts.append(f"Bảng thuật ngữ cố định:\n{clean_glossary}")
+        if clean_tail:
+            parts.append(f"Mạch văn liền trước (chỉ nối giọng/xưng hô, KHÔNG dịch lại):\n{clean_tail[-300:]}")
+        if include_title and clean_title:
+            parts.append(f"Tiêu đề: {clean_title}")
 
         source_label = {
             "zh": "Văn bản tiếng Trung",
             "en": "Văn bản tiếng Anh",
         }.get(source_lang, "Văn bản convert")
-        parts.append(f"{source_label}:\n{source_chunk}")
+        parts.append(f"{source_label}:\n{clean_source}")
         return PromptPayload(system_prompt=system_prompt, user_prompt="\n\n".join(parts))
 
     def parse_chunk_response(
@@ -415,10 +422,13 @@ class LiteraryLLMProfile(PromptProfile):
             f"{lang_guidance}\n"
             f"Chỉ trả về đúng thẻ sau, không giải thích:\n{tag_schema}"
         )
-        notes_block = f"Quy tắc:\n{custom_notes.strip()}\n\n" if (custom_notes or "").strip() else ""
-        user_lines = [f"{notes_block}Tên gốc: {title}"]
-        if has_author:
-            user_lines.append(f"Tác giả: {author.strip()}")
+        clean_notes = sanitize_text_for_llm(custom_notes, escape_xml_delimiters=True).strip()
+        clean_title = sanitize_text_for_llm(title, escape_xml_delimiters=True)
+        clean_author = sanitize_text_for_llm(author, escape_xml_delimiters=True).strip()
+        notes_block = f"Quy tắc:\n{clean_notes}\n\n" if clean_notes else ""
+        user_lines = [f"{notes_block}Tên gốc: {clean_title}"]
+        if clean_author:
+            user_lines.append(f"Tác giả: {clean_author}")
         return PromptPayload(system_prompt=system_prompt, user_prompt="\n".join(user_lines))
 
     def parse_title_response(
@@ -492,7 +502,10 @@ def build_polish_prompt(
 ) -> PromptPayload:
     """Build a compact Pass 2 editing prompt to refine Hán Việt names, danh xưng, and webnovel flow."""
     genre_hint = f" Văn phong ưu tiên: {GENRE_LABELS[genre]}." if (genre and genre != "auto" and genre in GENRE_LABELS) else ""
-    has_zh_source = bool((source_text or "").strip()) and source_lang == "zh"
+    clean_source_text = sanitize_text_for_llm(source_text, escape_xml_delimiters=False).strip()
+    clean_draft_text = sanitize_text_for_llm(draft_text, escape_xml_delimiters=False)
+    clean_custom_notes = sanitize_text_for_llm(custom_notes, escape_xml_delimiters=False)
+    has_zh_source = bool(clean_source_text) and source_lang == "zh"
     if has_zh_source:
         name_rule = (
             "1) Đối chiếu bản gốc tiếng Trung để chuyển TOÀN BỘ tên người/địa danh bị để Pinyin hoặc dịch sai "
@@ -513,16 +526,16 @@ def build_polish_prompt(
         "chỉ trả về DUY NHẤT văn bản tiếng Việt đã biên tập, không giải thích."
     )
     parts: list[str] = []
-    filter_target = source_text.strip() if has_zh_source else draft_text
+    filter_target = clean_source_text if has_zh_source else clean_draft_text
     filter_lang = source_lang if has_zh_source else "vi_convert"
-    filtered_notes = filter_custom_notes_for_text(custom_notes, filter_target, filter_lang)
+    filtered_notes = filter_custom_notes_for_text(clean_custom_notes, filter_target, filter_lang)
     if filtered_notes:
         parts.append(f"Quy tắc tên nhân vật & xưng hô bắt buộc (chỉ áp dụng khi xuất hiện trong đoạn):\n{filtered_notes}")
     if (previous_tail or "").strip():
         parts.append(f"Mạch văn trước (chỉ tham khảo xưng hô, không viết lại):\n{previous_tail.strip()[-220:]}")
     if has_zh_source:
-        parts.append(f"Văn bản gốc tiếng Trung (để đối chiếu tên riêng Hán Việt & sắc thái):\n{source_text.strip()}")
-    parts.append(f"Bản dịch nháp cần biên tập:\n{draft_text}")
+        parts.append(f"Văn bản gốc tiếng Trung (để đối chiếu tên riêng Hán Việt & sắc thái):\n{clean_source_text}")
+    parts.append(f"Bản dịch nháp cần biên tập:\n{clean_draft_text}")
     return PromptPayload(system_prompt=system_prompt, user_prompt="\n\n".join(parts))
 
 
@@ -544,11 +557,14 @@ class HunyuanMTProfile(PromptProfile):
         genre: str = "auto",
         previous_tail: str = "",
     ) -> str:
-        user_pairs = parse_terminology_pairs(custom_notes)
+        clean_source = sanitize_text_for_llm(source_text, escape_xml_delimiters=False)
+        clean_notes = sanitize_text_for_llm(custom_notes, escape_xml_delimiters=False)
+        user_pairs = parse_terminology_pairs(clean_notes)
         genre_pairs = HUNYUAN_GENRE_PRONOUN_PAIRS.get(genre, []) if source_lang == "zh" else []
         common_pairs = HUNYUAN_COMMON_ZH_TERMS if source_lang == "zh" else []
         combined_pairs = user_pairs + genre_pairs + common_pairs
-        matched_pairs = filter_terminology_for_text(combined_pairs, source_text, source_lang)
+        matched_pairs = filter_terminology_for_text(combined_pairs, clean_source, source_lang)
+        source_text = clean_source
         context = (previous_tail or "").strip()[-240:]
 
         if source_lang == "zh":
@@ -708,7 +724,9 @@ class CompactLocalLLMProfile(PromptProfile):
             "Biên tập viên convert Trung - Việt. Chuyển thành tiếng Việt mượt, bỏ từ thừa "
             "(đích, địa, liễu, tại, bả, một cái...), đảo ngữ pháp thuần Việt, giữ đủ ý/tên riêng. Chỉ trả về văn bản đã sửa.",
         )
-        filtered_notes = filter_custom_notes_for_text(custom_notes, source_chunk, source_lang)
+        clean_source = sanitize_text_for_llm(source_chunk, escape_xml_delimiters=False)
+        clean_notes = sanitize_text_for_llm(custom_notes, escape_xml_delimiters=False)
+        filtered_notes = filter_custom_notes_for_text(clean_notes, clean_source, source_lang)
         notes_rule = " Tuân thủ tuyệt đối 'Quy tắc tên riêng' (ưu tiên hơn cách tự dịch)." if filtered_notes else ""
         if genre and genre != "auto" and genre in GENRE_LABELS:
             system_prompt = f"{base_system}{notes_rule} Văn phong: {GENRE_LABELS[genre]}."
@@ -721,9 +739,9 @@ class CompactLocalLLMProfile(PromptProfile):
         if (previous_tail or "").strip():
             parts.append(f"Mạch văn trước (không dịch lại):\n{previous_tail.strip()[-180:]}")
         if parts:
-            parts.append(f"Văn bản cần dịch:\n{source_chunk}")
+            parts.append(f"Văn bản cần dịch:\n{clean_source}")
         else:
-            parts.append(source_chunk)
+            parts.append(clean_source)
         return PromptPayload(system_prompt=system_prompt, user_prompt="\n\n".join(parts))
 
     def parse_chunk_response(
@@ -762,7 +780,9 @@ class CompactLocalLLMProfile(PromptProfile):
                 "Chỉ trả về DUY NHẤT 1 dòng tên truyện/chương đã dịch hoặc chuẩn hóa sang tiếng Việt đẹp, "
                 "không giải thích, không dấu ngoặc kép."
             )
-        user_msg = f"Quy tắc tên riêng:\n{custom_notes.strip()}\n\n{title}" if (custom_notes or "").strip() else title
+        clean_title = sanitize_text_for_llm(title, escape_xml_delimiters=False)
+        clean_notes = sanitize_text_for_llm(custom_notes, escape_xml_delimiters=False).strip()
+        user_msg = f"Quy tắc tên riêng:\n{clean_notes}\n\n{clean_title}" if clean_notes else clean_title
         return PromptPayload(system_prompt=sys_msg, user_prompt=user_msg)
 
     def parse_title_response(

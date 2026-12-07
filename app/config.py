@@ -24,11 +24,9 @@ DEFAULT_BASE_URL = os.getenv("DEFAULT_BASE_URL", "")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 HUNYUAN_MODEL = os.getenv("HUNYUAN_MODEL", "demonbyron/HY-MT1.5-1.8B")
 HUNYUAN_7B_MODEL = os.getenv("HUNYUAN_7B_MODEL", "demonbyron/HY-MT1.5-7B:latest")
-GEMMA_LOCAL_MODEL = os.getenv("GEMMA_LOCAL_MODEL", "gemma3:4b")
 GEMMA4_E2B_MODEL = os.getenv("GEMMA4_E2B_MODEL", "gemma4:e2b")
 GEMMA4_E4B_MODEL = os.getenv("GEMMA4_E4B_MODEL", "gemma4:e4b")
-GEMMA4_12B_MODEL = os.getenv("GEMMA4_12B_MODEL", "gemma4:12b")
-VALID_POLISH_MODES = {"gemma3_4b", "gemma4_e2b", "gemma4_e4b", "gemma4_12b", "default"}
+VALID_POLISH_MODES = {"gemma4_e2b", "gemma4_e4b", "default"}
 GEMINI_THINKING_LEVEL = (os.getenv("GEMINI_THINKING_LEVEL", "minimal") or "minimal").strip().lower()
 VALID_GEMINI_THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -40,6 +38,7 @@ MAX_CHUNK_CHARS_ZH = 5000
 MAX_GLOSSARY_ENTRIES = 60
 MAX_RETRIES = 5
 TEXT_TRANSLATION_MAX_WORDS = int(os.getenv("TEXT_TRANSLATION_MAX_WORDS", "5000") or "5000")
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "100") or "100")
 
 OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180") or "180")
 OLLAMA_STALL_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_STALL_TIMEOUT_SECONDS", "60") or "60")
@@ -236,16 +235,20 @@ def get_text_translation_max_words() -> int:
     return 5000
 
 
+def get_max_upload_bytes() -> int:
+    """Resolve max uploaded file size limit in bytes from MAX_UPLOAD_MB (1-500 MB)."""
+    mb = _clamp_int(_read_env_var("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB)), MAX_UPLOAD_MB, 1, 500)
+    return mb * 1024 * 1024
+
+
 def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> list[dict[str, Any]]:
     """Return the available translation model presets (configured via backend/.env)."""
     env_provider, env_model, env_base_url = env_ai_config or get_env_ai_config()
     ollama_url = _read_env_var("OLLAMA_BASE_URL", OLLAMA_BASE_URL) or "http://localhost:11434/v1"
     hunyuan_model = _read_env_var("HUNYUAN_MODEL", HUNYUAN_MODEL) or "demonbyron/HY-MT1.5-1.8B"
     hunyuan_7b_model = _read_env_var("HUNYUAN_7B_MODEL", HUNYUAN_7B_MODEL) or "demonbyron/HY-MT1.5-7B:latest"
-    gemma_model = _read_env_var("GEMMA_LOCAL_MODEL", GEMMA_LOCAL_MODEL) or "gemma3:4b"
     gemma4_e2b_model = _read_env_var("GEMMA4_E2B_MODEL", GEMMA4_E2B_MODEL) or "gemma4:e2b"
     gemma4_e4b_model = _read_env_var("GEMMA4_E4B_MODEL", GEMMA4_E4B_MODEL) or "gemma4:e4b"
-    gemma4_12b_model = _read_env_var("GEMMA4_12B_MODEL", GEMMA4_12B_MODEL) or "gemma4:12b"
     ollama_cfg = get_ollama_runtime_config()
     scale = ollama_cfg["chunk_scale"]
     ollama_sampling: dict[str, Any] = {
@@ -284,23 +287,6 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
             "hint": "",
         },
         {
-            "id": "gemma3_4b",
-            "label": f"Gemma 3 4B — Ollama Local ({gemma_model})",
-            "provider": "openai_compatible",
-            "model": gemma_model,
-            "base_url": ollama_url,
-            "prompt_profile": "compact_local_llm",
-            "is_local_ollama": True,
-            "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
-            "supports_genre": True,
-            "supports_footnotes": False,
-            "supports_glossary_extraction": False,
-            "max_chunk_chars": _scaled_chars(1500),
-            "max_chunk_chars_zh": _scaled_chars(1000),
-            "sampling_options": dict(ollama_sampling),
-            "hint": "Chạy local qua Ollama (prompt gọn, tốc độ cao) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh.",
-        },
-        {
             "id": "gemma4_e2b",
             "label": f"Gemma 4 E2B — Ollama Local ({gemma4_e2b_model})",
             "provider": "openai_compatible",
@@ -333,23 +319,6 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
             "max_chunk_chars_zh": _scaled_chars(1000),
             "sampling_options": {**ollama_sampling, "think": False},
             "hint": "Chạy local qua Ollama (Gemma 4 E4B chất lượng cao hơn E2B, tắt thinking) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc, Tiếng Anh và dùng làm Pass 2 cho HY-MT1.5.",
-        },
-        {
-            "id": "gemma4_12b",
-            "label": f"Gemma 4 12B — Ollama Local ({gemma4_12b_model}) (khuyên dùng GPU)",
-            "provider": "openai_compatible",
-            "model": gemma4_12b_model,
-            "base_url": ollama_url,
-            "prompt_profile": "compact_local_llm",
-            "is_local_ollama": True,
-            "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
-            "supports_genre": True,
-            "supports_footnotes": False,
-            "supports_glossary_extraction": False,
-            "max_chunk_chars": _scaled_chars(1200),
-            "max_chunk_chars_zh": _scaled_chars(800),
-            "sampling_options": {**ollama_sampling, "think": False},
-            "hint": "Chạy local qua Ollama (Gemma 4 12B chất lượng cao, tắt thinking; khuyên dùng GPU) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc, Tiếng Anh và dùng làm Pass 2 cho HY-MT1.5.",
         },
         {
             "id": "hy_mt_1_5",
