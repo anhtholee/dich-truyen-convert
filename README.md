@@ -134,6 +134,7 @@ Once running, open your browser at: **http://127.0.0.1:8000** (or **http://local
 
 - **Windows:** `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`
 - **macOS / Linux:** `python -m unittest discover -s tests -v`
+- Run a single domain module (e.g., security or Ollama tests): `.\.venv\Scripts\python.exe -m unittest tests.test_security -v`
 
 ---
 
@@ -252,7 +253,7 @@ To add a brand-new item to the **Mô hình dịch** dropdown alongside the exist
    ```bash
    ollama rm gemma3:4b
    ```
-   *(If you run the automated test suite after removing a built-in preset, also update the expected preset ID list in [`tests/test_pipeline.py`](tests/test_pipeline.py).)*
+   *(If you run the automated test suite after removing a built-in preset, also update the expected preset ID list in [`tests/test_ollama_and_presets.py`](tests/test_ollama_and_presets.py).)*
 
 ---
 
