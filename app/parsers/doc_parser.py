@@ -85,11 +85,14 @@ def _convert_doc_with_word_com(doc_path: Path, out_docx_path: Path) -> bool:
         word = win32com.client.DispatchEx("Word.Application")
         word.Visible = False
         word.DisplayAlerts = 0
+        # msoAutomationSecurityForceDisable = 3 (always disable VBA macros in untrusted .doc files)
+        word.AutomationSecurity = 3
         doc = word.Documents.Open(
             str(doc_path.resolve()),
             ConfirmConversions=False,
             ReadOnly=True,
             AddToRecentFiles=False,
+            UpdateLinks=0,
         )
         # wdFormatXMLDocument = 12
         doc.SaveAs2(str(out_docx_path.resolve()), FileFormat=12)

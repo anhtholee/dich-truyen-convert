@@ -224,9 +224,23 @@ select:focus {
   text-decoration: none;
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn.is-locked {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.btn.is-locked {
+  pointer-events: none;
+}
+
+input:disabled,
+select:disabled,
+textarea:disabled {
+  background: #f1f5f9;
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 0.72;
 }
 
 .btn-primary {

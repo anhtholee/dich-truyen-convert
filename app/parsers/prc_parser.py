@@ -12,8 +12,13 @@ from app.parsers.txt_parser import decode_bytes
 from app.parsers.utils import html_to_text, is_likely_toc_only, normalize_text
 
 
-def _decompress_palmdoc(data: bytes) -> bytes:
-    """Decompress PalmDOC LZ77 record."""
+MAX_PALMDOC_RECORD_DECOMPRESSED = 5 * 1024 * 1024
+MAX_PALMDOC_TOTAL_BYTES = 100 * 1024 * 1024
+MAX_NCX_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _decompress_palmdoc(data: bytes, max_output_bytes: int = MAX_PALMDOC_RECORD_DECOMPRESSED) -> bytes:
+    """Decompress PalmDOC LZ77 record with strict output bounds to prevent decompression bombs."""
     out = bytearray()
     i = 0
     n = len(data)
@@ -40,6 +45,8 @@ def _decompress_palmdoc(data: bytes) -> bytes:
                 continue
             for _ in range(length):
                 out.append(out[-dist])
+        if len(out) > max_output_bytes:
+            raise ValueError("Dữ liệu giải nén PalmDOC vượt giới hạn cho phép.")
     return bytes(out)
 
 
@@ -79,15 +86,20 @@ def _fallback_parse_palmdoc(file_path: Path, title_hint: str) -> ParsedDocument:
             encoding = "cp1252"
 
     chunks: list[bytes] = []
+    total_bytes = 0
     max_rec = min(len(records) - 1, text_records)
     for r_idx in range(1, max_rec + 1):
         rec = records[r_idx]
         if compression == 1:
-            chunks.append(rec)
+            part = rec
         elif compression == 2:
-            chunks.append(_decompress_palmdoc(rec))
+            part = _decompress_palmdoc(rec)
         else:
             raise ValueError(f"Định dạng nén PRC ({compression}) chưa được hỗ trợ ở fallback.")
+        total_bytes += len(part)
+        if total_bytes > MAX_PALMDOC_TOTAL_BYTES:
+            raise ValueError("Tổng dữ liệu giải nén PRC vượt giới hạn an toàn.")
+        chunks.append(part)
 
     raw_bytes = b"".join(chunks)
     if encoding == "utf-8":
@@ -112,6 +124,8 @@ def _fallback_parse_palmdoc(file_path: Path, title_hint: str) -> ParsedDocument:
 def _extract_ncx_chapters(ncx_path: Path, html_text: str) -> list[RawChapter]:
     """Parse NCX navPoints against unpacked HTML anchors."""
     try:
+        if ncx_path.stat().st_size > MAX_NCX_FILE_BYTES:
+            return []
         tree = ET.parse(str(ncx_path))
     except Exception:
         return []

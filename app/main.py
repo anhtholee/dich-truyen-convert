@@ -28,12 +28,23 @@ from app.config import (
     get_env_ai_config,
     get_env_api_key,
     get_max_chunk_chars,
+    get_max_upload_bytes,
+    get_model_presets,
     get_public_model_presets,
     get_text_translation_max_words,
     resolve_model_preset,
 )
 from app.exporters import export_novel
 from app.parsers import SUPPORTED_EXTENSIONS, parse_novel_file
+from app.security import (
+    MAX_CUSTOM_NOTES_CHARS,
+    MAX_TEXT_RAW_CHARS,
+    read_upload_with_limit,
+    sanitize_filename,
+    sanitize_text_for_llm,
+    validate_file_signature_and_safety,
+    validate_job_id,
+)
 from app.splitter import split_novel
 from app.storage import JobStorage, count_words_and_tokens, parse_chapter_selection
 from app.translator import GENRE_LABELS, SOURCE_LANG_LABELS, detect_source_language, translate_text
@@ -41,6 +52,24 @@ from app.worker import TranslationWorkerManager
 
 app = FastAPI(title="Dịch Truyện convert")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+VALID_EXPORT_FORMATS = {"pdf", "epub", "html", "docx", "prc", "txt"}
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Attach baseline HTTP security headers (XSS/clickjacking/MIME-sniffing protection)."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; "
+        "frame-src 'self' blob:; img-src 'self' data: blob:; connect-src 'self'; "
+        "object-src 'none'; base-uri 'self'; form-action 'self'",
+    )
+    return response
 
 storage = JobStorage()
 storage.recover_stale_running_jobs()
@@ -79,9 +108,48 @@ def _validate_model_source_lang(model_spec: dict, source_lang: str) -> None:
             status_code=400,
             detail=(
                 f"Mô hình {model_spec['label']} chỉ hỗ trợ Tiếng Trung gốc và Tiếng Anh, "
-                "không hỗ trợ dịch truyện Convert Hán Việt. Vui lòng chọn Gemini hoặc Gemma 3 4B."
+                "không hỗ trợ dịch truyện Convert Hán Việt. Vui lòng chọn Gemini hoặc Gemma 4."
             ),
         )
+
+
+def _validate_preset_id(model_preset: Optional[str], env_ai_config: tuple[str, str, str]) -> Optional[str]:
+    if model_preset is None or not model_preset.strip():
+        return None
+    clean_id = model_preset.strip()
+    valid_ids = {p["id"] for p in get_model_presets(env_ai_config=env_ai_config)}
+    if clean_id not in valid_ids:
+        raise HTTPException(status_code=400, detail=f"Mô hình dịch '{clean_id}' không hợp lệ.")
+    return clean_id
+
+
+def _validate_lang_and_genre(source_lang: str, genre: str) -> tuple[str, str]:
+    clean_lang = (source_lang or "").strip()
+    clean_genre = (genre or "").strip()
+    if clean_lang not in SOURCE_LANG_LABELS:
+        raise HTTPException(status_code=400, detail=f"Ngôn ngữ gốc '{clean_lang}' không hợp lệ.")
+    if clean_genre not in GENRE_LABELS:
+        raise HTTPException(status_code=400, detail=f"Thể loại '{clean_genre}' không hợp lệ.")
+    return clean_lang, clean_genre
+
+
+def _validate_polish_mode_value(polish_mode: Optional[str]) -> str:
+    clean = (polish_mode or "").strip()
+    if clean and clean not in VALID_POLISH_MODES:
+        raise HTTPException(status_code=400, detail=f"Chế độ Pass 2 '{clean}' không hợp lệ.")
+    return clean
+
+
+def _validate_custom_notes_value(custom_notes: Optional[str]) -> Optional[str]:
+    if custom_notes is None:
+        return None
+    cleaned = sanitize_text_for_llm(custom_notes, escape_xml_delimiters=False).strip()
+    if len(cleaned) > MAX_CUSTOM_NOTES_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Ghi chú nhân vật & quy tắc vượt quá giới hạn {MAX_CUSTOM_NOTES_CHARS:,} ký tự.",
+        )
+    return cleaned
 
 
 def _resolve_api_key(provider: str, provided_key: str) -> str:
@@ -135,7 +203,14 @@ def get_defaults():
 
 
 def _prepare_translate_text(payload: TranslateTextRequest) -> dict:
-    clean = (payload.text or "").strip()
+    raw_text = payload.text or ""
+    if len(raw_text) > MAX_TEXT_RAW_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Văn bản gốc vượt quá giới hạn {MAX_TEXT_RAW_CHARS:,} ký tự thô.",
+        )
+
+    clean = sanitize_text_for_llm(raw_text, escape_xml_delimiters=False).strip()
     if not clean:
         raise HTTPException(status_code=400, detail="Vui lòng nhập đoạn văn bản cần dịch.")
 
@@ -153,13 +228,17 @@ def _prepare_translate_text(payload: TranslateTextRequest) -> dict:
             ),
         )
 
-    source_lang = payload.source_lang if payload.source_lang in SOURCE_LANG_LABELS else "auto"
+    source_lang, genre = _validate_lang_and_genre(payload.source_lang, payload.genre)
     effective_lang = detect_source_language([clean]) if source_lang == "auto" else source_lang
 
-    model_spec = resolve_model_preset(payload.model_preset, env_ai_config=get_env_ai_config())
+    env_ai_cfg = get_env_ai_config()
+    preset_id = _validate_preset_id(payload.model_preset, env_ai_cfg)
+    model_spec = resolve_model_preset(preset_id, env_ai_config=env_ai_cfg)
     _validate_model_source_lang(model_spec, effective_lang)
 
-    genre = payload.genre if payload.genre in GENRE_LABELS else "auto"
+    clean_polish_mode = _validate_polish_mode_value(payload.polish_mode)
+    clean_notes = _validate_custom_notes_value(payload.custom_notes) or ""
+
     provider = model_spec["provider"]
     model = model_spec["model"]
     base_url = model_spec["base_url"]
@@ -171,10 +250,11 @@ def _prepare_translate_text(payload: TranslateTextRequest) -> dict:
             status_code=400,
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
-    _, polish_spec, polish_api_key = _resolve_polish_spec(payload.polish_mode, model_spec)
+    _, polish_spec, polish_api_key = _resolve_polish_spec(clean_polish_mode, model_spec)
 
     return {
         "clean": clean,
+        "clean_notes": clean_notes,
         "word_count": word_count,
         "approx_token_count": approx_token_count,
         "effective_lang": effective_lang,
@@ -205,7 +285,7 @@ def translate_text_endpoint(payload: TranslateTextRequest):
             source_lang=prep["effective_lang"],
             genre=prep["genre"],
             include_footnotes=payload.include_footnotes,
-            custom_notes=payload.custom_notes,
+            custom_notes=prep["clean_notes"],
             prompt_profile=model_spec["prompt_profile"],
             sampling_options=model_spec.get("sampling_options"),
             model_spec=model_spec,
@@ -247,7 +327,7 @@ async def translate_text_stream_endpoint(payload: TranslateTextRequest, request:
                 source_lang=prep["effective_lang"],
                 genre=prep["genre"],
                 include_footnotes=payload.include_footnotes,
-                custom_notes=payload.custom_notes,
+                custom_notes=prep["clean_notes"],
                 prompt_profile=model_spec["prompt_profile"],
                 sampling_options=model_spec.get("sampling_options"),
                 model_spec=model_spec,
@@ -331,6 +411,7 @@ def clear_recent_history():
 
 @app.post("/api/jobs/{job_id}/hide")
 def hide_recent_job(job_id: str):
+    validate_job_id(job_id)
     if not storage.hide_job_from_history(job_id):
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
     return {"ok": True, "job_id": job_id}
@@ -338,7 +419,7 @@ def hide_recent_job(job_id: str):
 
 @app.post("/api/inspect")
 async def inspect_file(file: UploadFile = File(...)):
-    original_name = file.filename or "truyen.txt"
+    original_name = sanitize_filename(file.filename or "truyen.txt")
     ext = Path(original_name).suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(
@@ -346,12 +427,11 @@ async def inspect_file(file: UploadFile = File(...)):
             detail=f"Định dạng '{ext}' chưa được hỗ trợ. Hỗ trợ: PDF, EPUB, PRC, DOC, DOCX, TXT.",
         )
 
+    content = await read_upload_with_limit(file, get_max_upload_bytes())
+    validate_file_signature_and_safety(content, ext)
+
     job_id = uuid.uuid4().hex[:12]
     saved_path = UPLOAD_DIR / f"{job_id}{ext}"
-
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="File tải lên bị rỗng.")
     saved_path.write_bytes(content)
 
     # --- Checksum-based deduplication: resume existing job for the same file ---
@@ -454,22 +534,34 @@ async def inspect_file(file: UploadFile = File(...)):
 
 @app.post("/api/jobs/{job_id}/start")
 def start_or_resume_job(job_id: str, payload: StartJobRequest):
+    validate_job_id(job_id)
     job = storage.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
 
-    # Also update source_lang / genre / include_footnotes / custom_notes / model_preset and restore recent history visibility
+    # Reject client-supplied provider/model/base_url/api_key overrides to prevent SSRF & key spoofing
+    if (
+        (payload.base_url is not None and payload.base_url.strip())
+        or (payload.provider and payload.provider.strip())
+        or (payload.model and payload.model.strip())
+        or (payload.api_key and payload.api_key.strip())
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Không hỗ trợ truyền provider, model, base_url hoặc api_key từ client. Vui lòng chọn model_preset cấu hình trên máy chủ (.env).",
+        )
+
+    source_lang_in, genre_in = _validate_lang_and_genre(payload.source_lang, payload.genre)
     effective_lang = (
-        payload.source_lang
-        if payload.source_lang in {"vi_convert", "zh", "en"}
+        source_lang_in
+        if source_lang_in in {"vi_convert", "zh", "en"}
         else (job.get("source_lang") or "vi_convert")
     )
+    env_ai_cfg = get_env_ai_config()
+    preset_id = _validate_preset_id(payload.model_preset, env_ai_cfg)
     model_spec = resolve_model_preset(
-        payload.model_preset,
-        provider=payload.provider,
-        model=payload.model,
-        base_url=payload.base_url,
-        env_ai_config=get_env_ai_config(),
+        preset_id,
+        env_ai_config=env_ai_cfg,
     )
     _validate_model_source_lang(model_spec, effective_lang)
 
@@ -477,7 +569,7 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
     model = model_spec["model"]
     base_url = model_spec["base_url"]
 
-    resolved_key = _resolve_api_key(provider, payload.api_key)
+    resolved_key = get_env_api_key(provider)
     if provider == "openai_compatible" and base_url and not resolved_key:
         resolved_key = "ollama"
     if not resolved_key and not base_url:
@@ -485,10 +577,10 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
             status_code=400,
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
+    clean_polish_mode = _validate_polish_mode_value(payload.polish_mode)
     effective_polish_mode, _, polish_api_key = _resolve_polish_spec(
-        payload.polish_mode,
+        clean_polish_mode,
         model_spec,
-        provided_key=payload.api_key,
     )
 
     # Parse & validate custom chapter selection & skipped chapters before mutating DB/starting worker
@@ -500,8 +592,15 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         target = len(selected_units)
+    elif payload.target_units is not None:
+        if payload.target_units < 1 or payload.target_units > total_units_int:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Số mục cần dịch (target_units={payload.target_units}) phải nằm trong khoảng 1–{total_units_int}.",
+            )
+        target = payload.target_units
     else:
-        target = payload.target_units if payload.target_units is not None else total_units_int
+        target = total_units_int
 
     skipped_units: Optional[list[int]] = None
     if payload.skip_chapters is not None:
@@ -513,9 +612,10 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
         else:
             skipped_units = []
 
+    validated_notes = _validate_custom_notes_value(payload.custom_notes)
     effective_notes = (
-        payload.custom_notes.strip()
-        if payload.custom_notes is not None
+        validated_notes
+        if validated_notes is not None
         else str(job.get("custom_notes") or "")
     )
     with storage._lock, storage._connect() as conn:
@@ -523,7 +623,7 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
             "UPDATE jobs SET source_lang = ?, genre = ?, include_footnotes = ?, custom_notes = ?, model_preset = ?, polish_mode = ?, hidden_in_history = 0 WHERE id = ?",
             (
                 effective_lang,
-                payload.genre,
+                genre_in,
                 1 if payload.include_footnotes else 0,
                 effective_notes,
                 model_spec["id"],
@@ -557,6 +657,7 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
 
 @app.post("/api/jobs/{job_id}/pause")
 def pause_job(job_id: str):
+    validate_job_id(job_id)
     job = storage.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
@@ -568,6 +669,7 @@ def pause_job(job_id: str):
 
 @app.post("/api/jobs/{job_id}/reset")
 def reset_job(job_id: str):
+    validate_job_id(job_id)
     job = storage.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
@@ -579,6 +681,7 @@ def reset_job(job_id: str):
 
 @app.get("/api/jobs/{job_id}")
 def get_job_status(job_id: str):
+    validate_job_id(job_id)
     job = storage.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
@@ -593,6 +696,10 @@ def get_job_status(job_id: str):
 
 @app.get("/api/jobs/{job_id}/export/{fmt}")
 def export_job(job_id: str, fmt: str, inline: int = Query(0)):
+    validate_job_id(job_id)
+    ext = (fmt or "").lower().strip()
+    if ext not in VALID_EXPORT_FORMATS:
+        raise HTTPException(status_code=400, detail=f"Định dạng xuất '{fmt}' không được hỗ trợ.")
     job = storage.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
@@ -602,11 +709,10 @@ def export_job(job_id: str, fmt: str, inline: int = Query(0)):
         raise HTTPException(status_code=400, detail="Chưa có chương/phần nào được dịch xong để xuất.")
 
     try:
-        data, mime_type = export_novel(fmt, job, completed_chapters)
+        data, mime_type = export_novel(ext, job, completed_chapters)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    ext = fmt.lower().strip()
     filename = _safe_filename(job.get("title") or "truyen-da-dich", ext)
     disposition = "inline" if (inline and ext == "pdf") else "attachment"
     encoded_name = quote(filename)
