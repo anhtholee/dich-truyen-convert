@@ -57,6 +57,18 @@
         </div>
       </div>
 
+      <div id="filePolishField" class="field hidden">
+        <label for="filePolishSelect">Nhuận sắc &amp; chỉnh xưng hô (Pass 2) <span class="muted">(Tùy chọn cho Hunyuan MT)</span></label>
+        <select id="filePolishSelect">
+          <option value="">Tắt (chỉ 1 bước HY-MT1.5 — nhanh nhất)</option>
+          <option value="gemma3_4b">Gemma 3 4B — Ollama Local (chỉnh xưng hô &amp; mượt văn)</option>
+          <option value="gemma4_e2b">Gemma 4 E2B — Ollama Local (nhẹ, chỉnh xưng hô &amp; mượt văn)</option>
+          <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)</option>
+          <option value="gemma4_12b">Gemma 4 12B — Ollama Local (chất lượng cao, khuyên dùng GPU, chỉnh xưng hô &amp; mượt văn)</option>
+          <option value="default">Gemini — Cloud (nhanh &amp; chỉnh xưng hô chuẩn nhất)</option>
+        </select>
+      </div>
+
       <div id="fileModelHint" class="model-hint muted hidden"></div>
       <div id="fileCompatWarning" class="warning-box hidden"></div>
 
@@ -201,6 +213,17 @@
             <select id="textGenreSelect"></select>
           </div>
         </div>
+        <div id="textPolishField" class="field hidden">
+          <label for="textPolishSelect">Nhuận sắc &amp; chỉnh xưng hô (Pass 2) <span class="muted">(Tùy chọn cho Hunyuan MT)</span></label>
+          <select id="textPolishSelect">
+            <option value="">Tắt (chỉ 1 bước HY-MT1.5 — nhanh nhất)</option>
+            <option value="gemma3_4b">Gemma 3 4B — Ollama Local (chỉnh xưng hô &amp; mượt văn)</option>
+            <option value="gemma4_e2b">Gemma 4 E2B — Ollama Local (nhẹ, chỉnh xưng hô &amp; mượt văn)</option>
+            <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)</option>
+          <option value="gemma4_12b">Gemma 4 12B — Ollama Local (chất lượng cao, khuyên dùng GPU, chỉnh xưng hô &amp; mượt văn)</option>
+            <option value="default">Gemini — Cloud (nhanh &amp; chỉnh xưng hô chuẩn nhất)</option>
+          </select>
+        </div>
         <div id="textModelHint" class="model-hint muted hidden"></div>
         <div id="textCompatWarning" class="warning-box hidden"></div>
         <label class="checkbox-label" id="textFootnotesLabel">
@@ -268,6 +291,6 @@
     </div>
   </main>
 
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

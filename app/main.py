@@ -24,6 +24,7 @@ from app.config import (
     DEFAULT_PROVIDER,
     STATIC_DIR,
     UPLOAD_DIR,
+    VALID_POLISH_MODES,
     get_env_ai_config,
     get_env_api_key,
     get_max_chunk_chars,
@@ -58,12 +59,14 @@ class StartJobRequest(BaseModel):
     target_units: Optional[int] = None
     chapter_selection: Optional[str] = None
     skip_chapters: Optional[str] = None
+    polish_mode: str = ""
     custom_notes: Optional[str] = None
 
 
 class TranslateTextRequest(BaseModel):
     text: str
     model_preset: Optional[str] = None
+    polish_mode: str = ""
     source_lang: str = "auto"
     genre: str = "auto"
     include_footnotes: bool = True
@@ -85,6 +88,28 @@ def _resolve_api_key(provider: str, provided_key: str) -> str:
     if provided_key.strip():
         return provided_key.strip()
     return get_env_api_key(provider)
+
+
+def _resolve_polish_spec(
+    polish_mode: Optional[str],
+    model_spec: dict,
+    provided_key: str = "",
+) -> tuple[str, Optional[dict], str]:
+    clean_mode = (polish_mode or "").strip()
+    if model_spec.get("prompt_profile") != "hunyuan_mt" or clean_mode not in VALID_POLISH_MODES:
+        return "", None, ""
+    polish_spec = resolve_model_preset(clean_mode, env_ai_config=get_env_ai_config())
+    p_provider = polish_spec["provider"]
+    p_base_url = polish_spec["base_url"]
+    p_key = _resolve_api_key(p_provider, provided_key) if p_provider == model_spec.get("provider") else get_env_api_key(p_provider)
+    if p_provider == "openai_compatible" and p_base_url and not p_key:
+        p_key = "ollama"
+    if not p_key and not p_base_url:
+        raise HTTPException(
+            status_code=400,
+            detail="Chưa cấu hình API Key ở máy chủ (.env) cho mô hình nhuận sắc Pass 2. Vui lòng thiết lập GEMINI_API_KEY trong .env hoặc chọn Gemma 3 4B / Gemma 4 local.",
+        )
+    return clean_mode, polish_spec, p_key
 
 
 def _safe_filename(name: str, ext: str) -> str:
@@ -146,6 +171,7 @@ def _prepare_translate_text(payload: TranslateTextRequest) -> dict:
             status_code=400,
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
+    _, polish_spec, polish_api_key = _resolve_polish_spec(payload.polish_mode, model_spec)
 
     return {
         "clean": clean,
@@ -158,6 +184,8 @@ def _prepare_translate_text(payload: TranslateTextRequest) -> dict:
         "model": model,
         "base_url": base_url,
         "resolved_key": resolved_key,
+        "polish_spec": polish_spec,
+        "polish_api_key": polish_api_key,
     }
 
 
@@ -181,6 +209,8 @@ def translate_text_endpoint(payload: TranslateTextRequest):
             prompt_profile=model_spec["prompt_profile"],
             sampling_options=model_spec.get("sampling_options"),
             model_spec=model_spec,
+            polish_spec=prep["polish_spec"],
+            polish_api_key=prep["polish_api_key"],
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -221,6 +251,8 @@ async def translate_text_stream_endpoint(payload: TranslateTextRequest, request:
                 prompt_profile=model_spec["prompt_profile"],
                 sampling_options=model_spec.get("sampling_options"),
                 model_spec=model_spec,
+                polish_spec=prep["polish_spec"],
+                polish_api_key=prep["polish_api_key"],
                 stop_event=stop_event,
                 on_event=lambda ev: event_q.put(ev),
             )
@@ -348,6 +380,7 @@ async def inspect_file(file: UploadFile = File(...)):
             "approx_token_count": existing_job.get("approx_token_count", 0),
             "custom_notes": existing_job.get("custom_notes", ""),
             "model_preset": existing_job.get("model_preset") or "default",
+            "polish_mode": existing_job.get("polish_mode") or "",
             "sample_titles": [c["title"] for c in chapters[:5]],
             "resumed": True,
             "completed_units": audit["valid_completed_units"],
@@ -452,6 +485,11 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
             status_code=400,
             detail="Chưa cấu hình API Key ở máy chủ (.env). Vui lòng thiết lập GEMINI_API_KEY hoặc OPENAI_API_KEY trong file .env.",
         )
+    effective_polish_mode, _, polish_api_key = _resolve_polish_spec(
+        payload.polish_mode,
+        model_spec,
+        provided_key=payload.api_key,
+    )
 
     # Parse & validate custom chapter selection & skipped chapters before mutating DB/starting worker
     total_units_int = int(job["total_units"])
@@ -482,13 +520,14 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
     )
     with storage._lock, storage._connect() as conn:
         conn.execute(
-            "UPDATE jobs SET source_lang = ?, genre = ?, include_footnotes = ?, custom_notes = ?, model_preset = ?, hidden_in_history = 0 WHERE id = ?",
+            "UPDATE jobs SET source_lang = ?, genre = ?, include_footnotes = ?, custom_notes = ?, model_preset = ?, polish_mode = ?, hidden_in_history = 0 WHERE id = ?",
             (
                 effective_lang,
                 payload.genre,
                 1 if payload.include_footnotes else 0,
                 effective_notes,
                 model_spec["id"],
+                effective_polish_mode,
                 job_id,
             ),
         )
@@ -509,6 +548,8 @@ def start_or_resume_job(job_id: str, payload: StartJobRequest):
         model=model,
         base_url=base_url,
         model_preset=model_spec["id"],
+        polish_mode=effective_polish_mode,
+        polish_api_key=polish_api_key,
     )
     effective_skipped = skipped_units if skipped_units is not None else list(job.get("skipped_units") or [])
     return {"ok": True, "job_id": job_id, "selected_units": selected_units, "skipped_units": effective_skipped}

@@ -18,6 +18,8 @@
     sourceLangSelect: document.getElementById("sourceLangSelect"),
     fileGenreField: document.getElementById("fileGenreField"),
     genreSelect: document.getElementById("genreSelect"),
+    filePolishField: document.getElementById("filePolishField"),
+    filePolishSelect: document.getElementById("filePolishSelect"),
     rangeModeSelect: document.getElementById("rangeModeSelect"),
     unitCountField: document.getElementById("unitCountField"),
     unitCountLabel: document.getElementById("unitCountLabel"),
@@ -62,6 +64,8 @@
     textSourceLangSelect: document.getElementById("textSourceLangSelect"),
     textGenreField: document.getElementById("textGenreField"),
     textGenreSelect: document.getElementById("textGenreSelect"),
+    textPolishField: document.getElementById("textPolishField"),
+    textPolishSelect: document.getElementById("textPolishSelect"),
     textFootnotesLabel: document.getElementById("textFootnotesLabel"),
     textFootnotesCheckbox: document.getElementById("textFootnotesCheckbox"),
     textNotesDetails: document.getElementById("textNotesDetails"),
@@ -734,6 +738,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           model_preset: els.modelPresetSelect ? els.modelPresetSelect.value : "default",
+          polish_mode: els.filePolishSelect ? els.filePolishSelect.value : "",
           source_lang: els.sourceLangSelect ? els.sourceLangSelect.value : "auto",
           genre: els.genreSelect.value,
           include_footnotes: els.footnotesCheckbox.checked,
@@ -801,6 +806,9 @@
             const d = await r.json();
             if (els.modelPresetSelect && d.job.model_preset) {
               els.modelPresetSelect.value = d.job.model_preset;
+            }
+            if (els.filePolishSelect) {
+              els.filePolishSelect.value = d.job.polish_mode || "";
             }
             if (els.sourceLangSelect && d.job.source_lang) {
               els.sourceLangSelect.value = d.job.source_lang;
@@ -910,12 +918,19 @@
     return "vi_convert";
   }
 
-  function syncNotesFormatHint(preset, textareaEl, warnEl) {
+  function syncNotesFormatHint(preset, textareaEl, warnEl, polishSelect = null) {
     if (!textareaEl) return;
     const isHunyuan = preset && preset.prompt_profile === "hunyuan_mt";
-    textareaEl.placeholder = isHunyuan ? HUNYUAN_NOTES_PLACEHOLDER : DEFAULT_NOTES_PLACEHOLDER;
+    const hasPolish = Boolean(isHunyuan && polishSelect && polishSelect.value);
+    if (hasPolish) {
+      textareaEl.placeholder =
+        "Pass 1 (Hunyuan MT) dùng cặp 'Từ gốc = Tên Việt' (VD: 隗辛 = Ngỗi Tân).\n" +
+        "Pass 2 hiểu cả quy tắc xưng hô tự do (VD: Ngỗi Tân là học sinh, gọi Trương Mẹ là cô/bác).";
+    } else {
+      textareaEl.placeholder = isHunyuan ? HUNYUAN_NOTES_PLACEHOLDER : DEFAULT_NOTES_PLACEHOLDER;
+    }
     if (!warnEl) return;
-    if (!isHunyuan) {
+    if (!isHunyuan || hasPolish) {
       warnEl.textContent = "";
       warnEl.classList.add("hidden");
       return;
@@ -925,7 +940,7 @@
     if (hasInvalidLine) {
       warnEl.textContent =
         'Hunyuan MT 1.5 chỉ khóa được tên theo cặp "Từ gốc = Tên Việt" (VD: 隗辛 = Ngỗi Tân). ' +
-        'Các dòng mô tả tự do như "nhân vật chính là..." sẽ bị bỏ qua — hãy đổi sang định dạng cặp hoặc chọn Gemini / Gemma 3 4B.';
+        'Các dòng mô tả tự do như "nhân vật chính là..." sẽ bị bỏ qua trừ khi bật "Nhuận sắc & chỉnh xưng hô (Pass 2)" hoặc chọn Gemini / Gemma 3 4B.';
       warnEl.classList.remove("hidden");
     } else {
       warnEl.textContent = "";
@@ -949,6 +964,8 @@
     langSelect,
     genreField,
     genreSelect,
+    polishField,
+    polishSelect,
     footnotesLabel,
     footnotesCheckbox,
     hintEl,
@@ -961,12 +978,15 @@
     const supportsGenre = preset.supports_genre !== false;
     const supportsFootnotes = preset.supports_footnotes !== false;
     const supportedLangs = preset.supported_source_langs || ["auto", "vi_convert", "zh", "en"];
+    const isHunyuan = preset.prompt_profile === "hunyuan_mt";
 
     if (genreSelect) genreSelect.disabled = !supportsGenre;
     if (genreField) genreField.classList.toggle("disabled-control", !supportsGenre);
+    if (polishField) polishField.classList.toggle("hidden", !isHunyuan);
+    if (polishSelect) polishSelect.disabled = !isHunyuan;
     if (footnotesCheckbox) footnotesCheckbox.disabled = !supportsFootnotes;
     if (footnotesLabel) footnotesLabel.classList.toggle("disabled-control", !supportsFootnotes);
-    syncNotesFormatHint(preset, notesTextarea, notesWarnEl);
+    syncNotesFormatHint(preset, notesTextarea, notesWarnEl, polishSelect);
 
     if (hintEl) {
       if (preset.hint) {
@@ -988,7 +1008,7 @@
       if (!compatible) {
         warnEl.textContent =
           `Mô hình ${preset.label || preset.id} chỉ hỗ trợ Tiếng Trung gốc và Tiếng Anh, không hỗ trợ dịch Convert Hán Việt. ` +
-          `Nếu văn bản gốc thực chất là tiếng Trung/Anh, hãy chọn trực tiếp ở mục Ngôn ngữ gốc; ngược lại hãy chọn Gemini hoặc Gemma 3 4B.`;
+          `Nếu văn bản gốc thực chất là tiếng Trung/Anh, hãy chọn trực tiếp ở mục Ngôn ngữ gốc; ngược lại hãy chọn Gemini, Gemma 3 4B hoặc dòng Gemma 4.`;
         warnEl.classList.remove("hidden");
       } else {
         warnEl.textContent = "";
@@ -1004,6 +1024,8 @@
       langSelect: els.sourceLangSelect,
       genreField: els.fileGenreField,
       genreSelect: els.genreSelect,
+      polishField: els.filePolishField,
+      polishSelect: els.filePolishSelect,
       footnotesLabel: els.fileFootnotesLabel,
       footnotesCheckbox: els.footnotesCheckbox,
       hintEl: els.fileModelHint,
@@ -1025,6 +1047,8 @@
       langSelect: els.textSourceLangSelect,
       genreField: els.textGenreField,
       genreSelect: els.textGenreSelect,
+      polishField: els.textPolishField,
+      polishSelect: els.textPolishSelect,
       footnotesLabel: els.textFootnotesLabel,
       footnotesCheckbox: els.textFootnotesCheckbox,
       hintEl: els.textModelHint,
@@ -1130,6 +1154,7 @@
     try {
       const payload = {
         modelPreset: els.textModelPresetSelect ? els.textModelPresetSelect.value : "default",
+        polishMode: els.textPolishSelect ? els.textPolishSelect.value : "",
         text: els.textSourceInput ? els.textSourceInput.value : "",
         sourceLang: els.textSourceLangSelect ? els.textSourceLangSelect.value : "auto",
         genre: els.textGenreSelect ? els.textGenreSelect.value : "auto",
@@ -1236,6 +1261,9 @@
       if (!saved || typeof saved !== "object") return;
       if (els.textModelPresetSelect && saved.modelPreset) {
         els.textModelPresetSelect.value = saved.modelPreset;
+      }
+      if (els.textPolishSelect && typeof saved.polishMode === "string") {
+        els.textPolishSelect.value = saved.polishMode;
       }
       if (els.textSourceInput && typeof saved.text === "string") {
         els.textSourceInput.value = saved.text;
@@ -1385,6 +1413,9 @@
       if (els.modelPresetSelect && data.model_preset) {
         els.modelPresetSelect.value = data.model_preset;
       }
+      if (els.filePolishSelect) {
+        els.filePolishSelect.value = data.polish_mode || "";
+      }
       if (els.sourceLangSelect && data.source_lang) {
         els.sourceLangSelect.value = data.source_lang;
       }
@@ -1474,14 +1505,6 @@
     manualPreviewLoaded = false;
     activeCompletedUnits = new Set();
     resetActivityLog(activeJobId);
-    const skipParsed = getSkippedUnitsParsed();
-    if (!skipParsed.ok) {
-      updateRangeSelectionPreview();
-      alert(`Mục bỏ qua không hợp lệ: ${skipParsed.error}`);
-      return;
-    }
-    const skipChapters = els.skipChaptersInput ? els.skipChaptersInput.value.trim() : "";
-
     clearErrorBox();
     clearGapNotice();
     els.pdfPreviewFrame.removeAttribute("src");
@@ -1513,12 +1536,21 @@
   if (els.modelPresetSelect) {
     els.modelPresetSelect.addEventListener("change", syncFileModelCapabilities);
   }
+  if (els.filePolishSelect) {
+    els.filePolishSelect.addEventListener("change", syncFileModelCapabilities);
+  }
   if (els.sourceLangSelect) {
     els.sourceLangSelect.addEventListener("change", syncFileModelCapabilities);
   }
   if (els.textModelPresetSelect) {
     els.textModelPresetSelect.addEventListener("change", () => {
       updateTextInputMetrics();
+      saveTextStateToStorage();
+    });
+  }
+  if (els.textPolishSelect) {
+    els.textPolishSelect.addEventListener("change", () => {
+      syncTextModelCapabilities();
       saveTextStateToStorage();
     });
   }
@@ -1654,6 +1686,17 @@
             const prefix = langLabel ? `Ngôn ngữ: ${langLabel} • ` : "";
             els.textOutputMeta.textContent = tot > 1 ? `${prefix}Đang dịch phần ${idx}/${tot}...` : `${prefix}Đang dịch...`;
           }
+        } else if (ev.type === "polish_start") {
+          liveChunkText = "";
+          if (els.textOutputMeta) {
+            const langLabel = SOURCE_LANG_LABELS[detectedLang] || detectedLang || "";
+            const idx = Number(ev.chunk_index || 1);
+            const tot = Number(ev.total_chunks || totalChunks || 1);
+            const prefix = langLabel ? `Ngôn ngữ: ${langLabel} • ` : "";
+            els.textOutputMeta.textContent = tot > 1
+              ? `${prefix}Đang nhuận sắc & chỉnh xưng hô phần ${idx}/${tot} (Pass 2)...`
+              : `${prefix}Đang nhuận sắc & chỉnh xưng hô (Pass 2)...`;
+          }
         } else if (ev.type === "delta") {
           liveChunkText += ev.text || "";
           updateLiveOutputDisplay();
@@ -1699,6 +1742,7 @@
           body: JSON.stringify({
             text,
             model_preset: els.textModelPresetSelect ? els.textModelPresetSelect.value : "default",
+            polish_mode: els.textPolishSelect ? els.textPolishSelect.value : "",
             source_lang: els.textSourceLangSelect ? els.textSourceLangSelect.value : "auto",
             genre: els.textGenreSelect ? els.textGenreSelect.value : "auto",
             include_footnotes: els.textFootnotesCheckbox ? els.textFootnotesCheckbox.checked : true,

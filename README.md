@@ -10,7 +10,7 @@
 - **Two translation modes:**
   - **Dịch File Truyện:** Full book/file translation supporting `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, and `.txt` with SQLite progress persistence, partial trial runs (`N` chapters), pause/resume, and export to **PDF** (with clickable TOC bookmarks), **EPUB**, **HTML**, **DOCX**, **PRC**, or **TXT**.
   - **Dịch Văn Bản:** Side-by-side quick text translator (default limit `5,000` words/CJK chars) with live token streaming for local Ollama models, instant cancellation (`Hủy`), `localStorage` draft persistence, copy (including footnotes), and `.txt` download.
-- **Model dropdown selector (Backend-configured):** Switch in the UI between **Gemini** (default frontier model), **Gemma 3 4B**, **Hunyuan MT 1.5 1.8B**, and **Hunyuan MT 1.5 7B** running locally via Ollama—no API keys or internal URLs exposed in the frontend.
+- **Model dropdown selector (Backend-configured):** Switch in the UI between **Gemini** (default frontier model), **Gemma 3 4B**, **Gemma 4 E2B**, **Gemma 4 E4B**, **Gemma 4 12B**, **Hunyuan MT 1.5 1.8B**, and **Hunyuan MT 1.5 7B** running locally via Ollama—no API keys or internal URLs exposed in the frontend. **Gemma 3 4B**, **Gemma 4 E2B/E4B/12B**, and **Gemini** can also run as an optional **Pass 2** editor after `HY-MT1.5`.
 - **Multi-language auto-detection + manual override:** Automatically detects Hán Việt *convert* (`vi_convert`), raw Chinese (`zh`), or English (`en`), with compatibility checks (for example, guarding `vi_convert` when a Chinese/English-only model like Hunyuan MT 1.5 is selected).
 - **Character Names & Mandatory Notes + Book Title Translation:** Collapsible **Tên nhân vật & Ghi chú bắt buộc** box on both tabs locks names/pronouns and feeds Hunyuan MT 1.5's native Terminology Intervention (`Source = Target`). Novel titles, authors, and chapter headings are also translated automatically.
 - **Live & final elapsed timer (`Thời gian dịch`):** Tracks translation duration live during execution and records final elapsed time in both tabs.
@@ -26,7 +26,7 @@
 - **Hai chế độ dịch:**
   - **Dịch File Truyện:** Hỗ trợ `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, `.txt`; lưu tiến độ từng chương/đoạn vào SQLite, dịch thử `N` mục đầu, tạm dừng/tiếp tục tức thì, và xuất **PDF** (kèm mục lục bấm chuyển trang), **EPUB**, **HTML**, **DOCX**, **PRC**, **TXT**.
   - **Dịch Văn Bản:** Giao diện 2 cột dịch nhanh đoạn văn (giới hạn mặc định `5.000` từ/chữ Hán), hỗ trợ **streaming chữ trực tiếp** với Ollama local, bấm **Hủy** dừng CPU/GPU ngay lập tức, tự lưu nháp trên trình duyệt, sao chép kèm chú giải và tải `.txt`.
-- **Chọn mô hình trực tiếp trên giao diện:** Chuyển đổi nhanh giữa **Gemini** (mặc định), **Gemma 3 4B**, **Hunyuan MT 1.5 1.8B** và **Hunyuan MT 1.5 7B** (Ollama local); toàn bộ API key và URL nội bộ chỉ nằm ở backend `.env`.
+- **Chọn mô hình trực tiếp trên giao diện:** Chuyển đổi nhanh giữa **Gemini** (mặc định), **Gemma 3 4B**, **Gemma 4 E2B**, **Gemma 4 E4B**, **Gemma 4 12B**, **Hunyuan MT 1.5 1.8B** và **Hunyuan MT 1.5 7B** (Ollama local); toàn bộ API key và URL nội bộ chỉ nằm ở backend `.env`. **Gemma 3 4B**, **Gemma 4 E2B/E4B/12B** và **Gemini** cũng có thể dùng làm **Pass 2** nhuận sắc & chỉnh xưng hô cho `HY-MT1.5`.
 - **Nhận diện ngôn ngữ tự động + chọn thủ công:** Phân biệt Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh, đồng thời cảnh báo nếu chọn mô hình không hỗ trợ Convert (như Hunyuan MT 1.5).
 - **Khóa tên nhân vật & dịch tiêu đề truyện:** Ô **Tên nhân vật & Ghi chú bắt buộc** giúp cố định tên riêng/xưng hô (đặc biệt hỗ trợ cú pháp `Tên gốc = Tên Việt` cho Hunyuan MT 1.5) và tự động dịch tên truyện, tên tác giả, tiêu đề chương.
 - **Hiển thị thời gian dịch & phục hồi phiên bền vững:** Đếm thời gian dịch trực tiếp khi đang chạy ở cả 2 tab; nhận diện file trùng mã SHA-256 trong `data/jobs.db` để dịch tiếp đúng chỗ còn thiếu.
@@ -48,12 +48,15 @@ Copy `.env.example` to `.env` and fill in the settings you need (all API keys an
 | `OPENAI_API_KEY` | *(empty)* | OpenAI / OpenRouter / compatible API key (not needed for local Ollama) |
 | `GEMINI_THINKING_LEVEL` | `minimal` | Gemini thinking budget/level: `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama endpoint (supports `/v1` or base URL; native `/api/chat` is derived automatically) |
-| `GEMMA_LOCAL_MODEL` | `gemma3:4b` | Model tag used by the Gemma Ollama preset |
+| `GEMMA_LOCAL_MODEL` | `gemma3:4b` | Model tag used by the Gemma 3 4B Ollama preset |
+| `GEMMA4_E2B_MODEL` | `gemma4:e2b` | Model tag used by the Gemma 4 E2B Ollama preset |
+| `GEMMA4_E4B_MODEL` | `gemma4:e4b` | Model tag used by the Gemma 4 E4B Ollama preset |
+| `GEMMA4_12B_MODEL` | `gemma4:12b` | Model tag used by the Gemma 4 12B Ollama preset |
 | `HUNYUAN_MODEL` | `demonbyron/HY-MT1.5-1.8B` | Model tag used by the Hunyuan MT 1.5 1.8B preset |
 | `HUNYUAN_7B_MODEL` | `demonbyron/HY-MT1.5-7B:latest` | Model tag used by the Hunyuan MT 1.5 7B preset |
 | `OLLAMA_TIMEOUT_SECONDS` | `180` | Hard wall-clock timeout (seconds) per chunk; fails fast without timeout retry storms |
 | `OLLAMA_STALL_TIMEOUT_SECONDS` | `60` | Max idle wait (seconds) between streamed tokens |
-| `OLLAMA_NUM_CTX` | `2048` | Baseline context window for Ollama (auto-expands up to `8192` only if a prompt needs more) |
+| `OLLAMA_NUM_CTX` | `2048` | Baseline context window for Ollama (auto-expands as needed and stabilizes up to `4096` per model to reuse KV cache) |
 | `OLLAMA_KEEP_ALIVE` | `10m` | Keeps the Ollama model loaded in RAM/VRAM between chunks |
 | `OLLAMA_NUM_THREADS` | *(unset)* | Optional CPU thread override (`num_thread`). Leave commented out for auto CPU/GPU behavior |
 | `OLLAMA_CHUNK_SCALE` | `1.0` | Chunk-size multiplier (`0.25`–`4.0`) for all local Ollama presets (e.g. `1.5`–`2.0` on GPU) |
@@ -167,8 +170,11 @@ First stop the running server (`Ctrl + C` in the terminal), then delete the loca
 Before choosing a local Ollama model from the dropdown, pull the model tag in Ollama (make sure Ollama is running at `OLLAMA_BASE_URL`, e.g. `http://localhost:11434`):
 
 ```bash
-# General purpose (Convert Hán Việt + Chinese + English)
+# General purpose (Convert Hán Việt + Chinese + English, or Pass 2 editor for HY-MT1.5)
 ollama pull gemma3:4b
+ollama pull gemma4:e2b
+ollama pull gemma4:e4b
+ollama pull gemma4:12b
 
 # Fast Chinese/English -> Vietnamese NMT model
 ollama pull demonbyron/HY-MT1.5-1.8B
@@ -262,7 +268,11 @@ All local Ollama models share a balanced, deterministic baseline out of the box 
   ```
   *(Note: If a retry is triggered after an invalid/truncated chunk, the backend automatically increments `seed + attempt` so the retry does not repeat the same broken output.)*
 
-#### 2. GPU vs. CPU / WSL Speed Tuning
+#### 2. GPU vs. CPU / WSL Speed Tuning & Zero-Loss Optimizations
+- **Built-in speed optimizations (active automatically):**
+  - **Sticky `num_ctx` (up to `4096`):** The backend keeps `num_ctx` stable per model once expanded for normal chunks instead of shrinking back to `2048` on chapter titles or short paragraphs, preventing Ollama from discarding and reallocating KV cache between requests.
+  - **Thinking disabled by default for thinking models:** `gemma4:e2b` (and `qwen3` / `deepseek-r1`) automatically receive `"think": false` (with safe fallback on older endpoints) so output streams directly into `message.content`.
+  - **Rule-based chapter number fast-path:** Bare Chinese structural headers with no subtitle (such as `第一章` → `Chương 1`, `第十二回` → `Hồi 12`, `序章` → `Lời mở đầu`, `尾声` → `Vĩ thanh`) are converted instantly in Python without spending an extra Ollama call.
 - **If you have a dedicated GPU:** Increase chunk sizes and context for faster throughput and fewer chunk boundaries:
   ```dotenv
   OLLAMA_CHUNK_SCALE=1.5
@@ -270,12 +280,22 @@ All local Ollama models share a balanced, deterministic baseline out of the box 
   OLLAMA_TIMEOUT_SECONDS=120
   ```
 - **If you run Ollama on CPU / inside Ubuntu WSL:**
-  - Keep `OLLAMA_CHUNK_SCALE=1.0` (uses smaller CPU-safe chunks: `500` zh chars for `HY-MT1.5-7B`, `800` zh for `HY-MT1.5-1.8B`, `1000` zh for `gemma3:4b`) and `OLLAMA_NUM_CTX=2048`.
-  - If a 7B model exceeds `180s` on CPU, either switch to `HY-MT1.5-1.8B` / `gemma3:4b`, or increase `OLLAMA_TIMEOUT_SECONDS=300`.
-  - In the environment where Ollama runs (e.g. WSL `~/.bashrc` or systemd unit), enabling Flash Attention and quantized KV cache significantly speeds up CPU/low-VRAM inference:
+  - Keep `OLLAMA_CHUNK_SCALE=1.0` (uses smaller CPU-safe chunks: `500` zh chars for `HY-MT1.5-7B`, `800` zh for `HY-MT1.5-1.8B`, `1000` zh for `gemma3:4b` / `gemma4:e2b`) and `OLLAMA_NUM_CTX=2048`.
+  - On modern hybrid Intel CPUs (P-cores + E-cores), set `OLLAMA_NUM_THREADS` in `.env` to your **physical P-core count** so slow E-cores do not bottleneck generation.
+  - If a 7B model exceeds `180s` on CPU, either switch to `HY-MT1.5-1.8B` / `gemma4:e2b` / `gemma3:4b`, or increase `OLLAMA_TIMEOUT_SECONDS=300`.
+- **Recommended Ollama daemon settings (applies to Ollama server itself, NOT `.env`):**
+  - Enable Flash Attention, `q8_0` KV cache quantization (avoid `q4_0` so translation accuracy stays intact), and keep 2 models loaded simultaneously when running **2-pass** (`HY-MT1.5` + `Gemma`) to eliminate model reload swaps:
+  - **Windows (PowerShell — set once, then quit & reopen the Ollama tray app):**
+    ```powershell
+    [Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
+    [Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "User")
+    [Environment]::SetEnvironmentVariable("OLLAMA_MAX_LOADED_MODELS", "2", "User")
+    ```
+  - **Linux / WSL (`~/.bashrc` or systemd unit, then restart Ollama):**
     ```bash
     export OLLAMA_FLASH_ATTENTION=1
     export OLLAMA_KV_CACHE_TYPE=q8_0
+    export OLLAMA_MAX_LOADED_MODELS=2
     ```
   - On Windows machines, running Ollama **natively on Windows** instead of inside WSL2 avoids VM memory/scheduling overhead.
 

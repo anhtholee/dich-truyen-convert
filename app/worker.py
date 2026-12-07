@@ -6,13 +6,14 @@ import threading
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
-from app.config import get_max_chunk_chars, resolve_model_preset
+from app.config import VALID_POLISH_MODES, get_env_ai_config, get_env_api_key, get_max_chunk_chars, resolve_model_preset
 from app.prompt_profiles import get_prompt_profile
 from app.splitter import split_long_chapter_for_llm
 from app.storage import JobStorage, format_unit_ranges
 from app.translator import (
     _CJK_LANG_RE,
     merge_glossary,
+    polish_vietnamese_translation,
     translate_book_metadata,
     translate_chunk_with_retry,
     validate_chunk_translation,
@@ -22,11 +23,111 @@ _BARE_CHAPTER_HEADER_RE = re.compile(
     r"^(?:chương|hồi|phần|đoạn|quyển|chapter|part)\s*\d+$",
     re.IGNORECASE,
 )
+_BARE_ZH_CHAPTER_RE = re.compile(
+    r"^第\s*([0-9零〇一二三四五六七八九十百千万萬两兩]+)\s*([章回节節卷集幕部篇])$"
+)
+_ZH_UNIT_LABELS = {
+    "章": "Chương",
+    "回": "Hồi",
+    "节": "Tiết",
+    "節": "Tiết",
+    "卷": "Quyển",
+    "集": "Tập",
+    "幕": "Màn",
+    "部": "Bộ",
+    "篇": "Thiên",
+}
+_BARE_ZH_FIXED_TITLES = {
+    "楔子": "Phần mở đầu",
+    "序": "Lời mở đầu",
+    "序章": "Lời mở đầu",
+    "序言": "Lời mở đầu",
+    "前言": "Lời mở đầu",
+    "引子": "Lời mở đầu",
+    "尾声": "Vĩ thanh",
+    "尾聲": "Vĩ thanh",
+    "后记": "Hậu ký",
+    "後記": "Hậu ký",
+    "番外": "Ngoại truyện",
+    "完本感言": "Lời cảm ơn hoàn truyện",
+}
+
+
+def _zh_numeral_to_int(text: str) -> Optional[int]:
+    """Convert standard Chinese or ASCII numerals (e.g. '十二', '一百零五', '12') into an integer."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    digits = {
+        "零": 0,
+        "〇": 0,
+        "一": 1,
+        "二": 2,
+        "两": 2,
+        "兩": 2,
+        "三": 3,
+        "四": 4,
+        "五": 5,
+        "六": 6,
+        "七": 7,
+        "八": 8,
+        "九": 9,
+    }
+    units = {"十": 10, "百": 100, "千": 1000}
+    if len(s) >= 2 and all(ch in digits for ch in s):
+        return int("".join(str(digits[ch]) for ch in s))
+    total = 0
+    section = 0
+    num = 0
+    has_num = False
+    for ch in s:
+        if ch in digits:
+            num = digits[ch]
+            has_num = True
+        elif ch in units:
+            unit = units[ch]
+            if unit == 10 and not has_num:
+                num = 1
+            section += num * unit
+            num = 0
+            has_num = False
+        elif ch in ("万", "萬"):
+            section += num
+            if section == 0 and not has_num:
+                section = 1
+            total += section * 10000
+            section = 0
+            num = 0
+            has_num = False
+        else:
+            return None
+    return total + section + num
+
+
+def _translate_bare_structural_title(title: str, source_lang: str) -> Optional[str]:
+    """Deterministically translate subtitleless Chinese chapter markers (e.g. '第一章' -> 'Chương 1') without an LLM call."""
+    clean = (title or "").strip()
+    if not clean or source_lang != "zh":
+        return None
+    if clean in _BARE_ZH_FIXED_TITLES:
+        return _BARE_ZH_FIXED_TITLES[clean]
+    m = _BARE_ZH_CHAPTER_RE.fullmatch(clean)
+    if not m:
+        return None
+    num = _zh_numeral_to_int(m.group(1))
+    unit_label = _ZH_UNIT_LABELS.get(m.group(2))
+    if num is None or not unit_label:
+        return None
+    return f"{unit_label} {num}"
 
 
 def _should_translate_chapter_title(title: str, source_lang: str) -> bool:
     clean = (title or "").strip()
     if not clean or _BARE_CHAPTER_HEADER_RE.fullmatch(clean):
+        return False
+    if _translate_bare_structural_title(clean, source_lang) is not None:
         return False
     if source_lang == "zh" and not _CJK_LANG_RE.search(clean):
         return False
@@ -46,6 +147,7 @@ class TranslationWorkerManager:
         self._threads: Dict[str, threading.Thread] = {}
         self._stop_events: Dict[str, threading.Event] = {}
         self._api_keys: Dict[str, str] = {}
+        self._polish_api_keys: Dict[str, str] = {}
 
     def set_api_key(self, job_id: str, api_key: str) -> None:
         with self._lock:
@@ -73,10 +175,14 @@ class TranslationWorkerManager:
         model: Optional[str] = None,
         base_url: Optional[str] = None,
         model_preset: Optional[str] = None,
+        polish_mode: Optional[str] = None,
+        polish_api_key: str = "",
     ) -> None:
         with self._lock:
             if api_key.strip():
                 self._api_keys[job_id] = api_key.strip()
+            if polish_api_key.strip():
+                self._polish_api_keys[job_id] = polish_api_key.strip()
 
             existing = self._threads.get(job_id)
             ev = self._stop_events.get(job_id)
@@ -112,6 +218,8 @@ class TranslationWorkerManager:
                 updates["base_url"] = base_url
             if model_preset:
                 updates["model_preset"] = model_preset
+            if polish_mode is not None:
+                updates["polish_mode"] = polish_mode
 
             self.storage.update_job_status(job_id, **updates)
 
@@ -157,6 +265,18 @@ class TranslationWorkerManager:
             prompt_profile_name = model_spec["prompt_profile"]
             sampling_options = model_spec.get("sampling_options")
             profile = get_prompt_profile(prompt_profile_name)
+
+            polish_mode = (job.get("polish_mode") or "").strip()
+            polish_spec = None
+            polish_api_key = ""
+            if prompt_profile_name == "hunyuan_mt" and polish_mode in VALID_POLISH_MODES:
+                polish_spec = resolve_model_preset(polish_mode, env_ai_config=get_env_ai_config())
+                with self._lock:
+                    polish_api_key = self._polish_api_keys.get(job_id, "")
+                if not polish_api_key:
+                    polish_api_key = get_env_api_key(polish_spec["provider"])
+                if polish_spec["provider"] == "openai_compatible" and polish_spec["base_url"] and not polish_api_key:
+                    polish_api_key = "ollama"
             eff_footnotes = bool(job["include_footnotes"]) and profile.supports_footnotes
             max_chunk_chars = get_max_chunk_chars(source_lang, model_spec)
             glossary = dict(job.get("glossary") or {})
@@ -353,9 +473,15 @@ class TranslationWorkerManager:
                         )
 
                     total_units = int(job["total_units"])
+                    fast_title = (
+                        _translate_bare_structural_title(ch["title"], source_lang)
+                        if (sub_i == 1 and job["has_chapters"])
+                        else None
+                    )
                     need_inline_title = (
                         sub_i == 1
                         and bool(job["has_chapters"])
+                        and not fast_title
                         and not profile.needs_separate_chapter_title_call
                         and _should_translate_chapter_title(ch["title"], source_lang)
                     )
@@ -384,7 +510,9 @@ class TranslationWorkerManager:
 
                     total_retries += res.retries_used
                     if sub_i == 1 and job["has_chapters"]:
-                        if profile.needs_separate_chapter_title_call and _should_translate_chapter_title(ch["title"], source_lang):
+                        if fast_title:
+                            translated_title = fast_title
+                        elif profile.needs_separate_chapter_title_call and _should_translate_chapter_title(ch["title"], source_lang):
                             translated_title, _ = translate_book_metadata(
                                 provider=job["provider"],
                                 model=job["model"],
@@ -402,14 +530,38 @@ class TranslationWorkerManager:
                         elif need_inline_title and res.translated_title:
                             translated_title = res.translated_title
 
-                    translated_parts.append(res.translated_text.strip())
+                    translated_sub_text = res.translated_text.strip()
+                    if polish_spec and prompt_profile_name == "hunyuan_mt":
+                        if stop_event.is_set():
+                            raise InterruptedError("Đã tạm dừng trong khi chuẩn bị Pass 2.")
+                        self.storage.update_job_status(
+                            job_id,
+                            status_message=f"Đang nhuận sắc & chỉnh xưng hô (Pass 2) cho {ch['title']}"
+                            + (f" (đoạn {sub_i}/{len(sub_chunks)})..." if len(sub_chunks) > 1 else "..."),
+                        )
+                        translated_sub_text = polish_vietnamese_translation(
+                            draft_text=translated_sub_text,
+                            provider=polish_spec["provider"],
+                            model=polish_spec["model"],
+                            base_url=polish_spec["base_url"],
+                            api_key=polish_api_key,
+                            source_text=sub_text,
+                            source_lang=source_lang,
+                            genre=job["genre"],
+                            custom_notes=custom_notes,
+                            previous_tail=previous_tail,
+                            sampling_options=polish_spec.get("sampling_options"),
+                            stop_event=stop_event,
+                        )
+
+                    translated_parts.append(translated_sub_text)
                     if eff_footnotes and res.footnotes_text.strip():
                         footnote_parts.append(res.footnotes_text.strip())
 
                     if profile.supports_glossary:
                         glossary = merge_glossary(glossary, res.glossary_updates)
                     # Keep last ~300 chars of translated sub-chunk for continuity
-                    paras = [p.strip() for p in res.translated_text.split("\n\n") if p.strip()]
+                    paras = [p.strip() for p in translated_sub_text.split("\n\n") if p.strip()]
                     previous_tail = "\n\n".join(paras[-2:])[-300:] if paras else ""
 
                     # Checkpoint multi-chunk chapter progress after each finished sub-chunk

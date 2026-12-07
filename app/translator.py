@@ -26,8 +26,10 @@ from app.prompt_profiles import (
     GENRE_LABELS,
     SOURCE_LANG_LABELS,
     LiteraryLLMProfile,
+    build_polish_prompt,
     extract_tag as _extract_tag,
     get_prompt_profile,
+    strip_think_tags,
 )
 from app.splitter import split_long_chapter_for_llm
 
@@ -48,6 +50,14 @@ _VI_DIACRITIC_RE = re.compile(
     r"ỲÝỴỶỸ]"
 )
 _LATIN_ASCII_RE = re.compile(r"[A-Za-z]")
+_OLLAMA_STICKY_LOCK = threading.Lock()
+_OLLAMA_STICKY_NUM_CTX: dict[tuple[str, str], int] = {}
+
+
+def _reset_ollama_sticky_ctx() -> None:
+    """Clear per-model sticky num_ctx cache (primarily for deterministic unit testing)."""
+    with _OLLAMA_STICKY_LOCK:
+        _OLLAMA_STICKY_NUM_CTX.clear()
 
 
 def detect_source_language(texts: Iterable[str]) -> str:
@@ -192,6 +202,13 @@ def merge_glossary(base: dict[str, Any], updates: dict[str, dict[str, str]]) -> 
     return {"characters": merged_chars, "terms": merged_terms}
 
 
+def _normalize_blank_lines(text: str) -> str:
+    """Normalize line endings and collapse 3+ consecutive newlines so local models do not stop early."""
+    normalized = re.sub(r"\r\n?", "\n", text or "")
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
+
 def validate_chunk_translation(
     source_chunk: str,
     translated_text: str,
@@ -212,6 +229,13 @@ def validate_chunk_translation(
             return (
                 f"Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc "
                 f"(gốc: {src_cjk} chữ Hán, dịch: {tr_non_ws} ký tự)"
+            )
+        src_paras = [p for p in re.split(r"\n+", src_clean) if p.strip()]
+        tr_paras = [p for p in re.split(r"\n+", tr_clean) if p.strip()]
+        if src_cjk >= 250 and len(src_paras) >= 5 and len(tr_paras) <= len(src_paras) - 2:
+            return (
+                f"Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc "
+                f"(gốc: {len(src_paras)} đoạn, dịch: {len(tr_paras)} đoạn)"
             )
         if src_cjk < 150 and len(src_clean) >= 500 and len(tr_clean) < max(120, int(len(src_clean) * 0.35)):
             return (
@@ -418,7 +442,7 @@ def _compute_ollama_limits(
     elif source_lang == "zh":
         num_predict = max(256, int(len(source_chunk) * 2.8) + 128)
     else:
-        num_predict = max(256, int(len(source_chunk) * 0.55) + 160)
+        num_predict = max(256, int(len(source_chunk) * 0.80) + 220)
 
     prompt_est = _approx_token_count(system_prompt or "") + _approx_token_count(user_prompt) + 64
     needed_ctx = prompt_est + num_predict + 128
@@ -464,6 +488,15 @@ def _call_ollama_native(
         base_num_ctx=base_num_ctx,
         is_title=is_title,
     )
+    # Keep num_ctx stable per (endpoint, model) up to 4096 so alternating title/short/long calls do not thrash Ollama's KV cache.
+    sticky_cap = max(base_num_ctx, 4096)
+    ctx_key = (chat_url, model)
+    with _OLLAMA_STICKY_LOCK:
+        prev_ctx = _OLLAMA_STICKY_NUM_CTX.get(ctx_key, 0)
+        if prev_ctx > effective_num_ctx and prev_ctx <= sticky_cap:
+            effective_num_ctx = prev_ctx
+        elif effective_num_ctx <= sticky_cap and effective_num_ctx > prev_ctx:
+            _OLLAMA_STICKY_NUM_CTX[ctx_key] = effective_num_ctx
 
     messages: list[dict[str, str]] = []
     if system_prompt and system_prompt.strip():
@@ -495,6 +528,10 @@ def _call_ollama_native(
         "keep_alive": keep_alive,
         "options": ollama_options,
     }
+    if "think" in opts and opts["think"] is not None:
+        payload["think"] = bool(opts["think"])
+    elif any(tok in (model or "").lower() for tok in ("gemma4", "gemma-4", "qwen3", "deepseek-r1")):
+        payload["think"] = False
 
     client = httpx.Client(
         timeout=httpx.Timeout(connect=10.0, read=stall_timeout, write=30.0, pool=10.0)
@@ -520,51 +557,70 @@ def _call_ollama_native(
         watcher_thread.start()
 
     parts: list[str] = []
+    thinking_chars = 0
     try:
-        with client.stream("POST", chat_url, json=payload) as resp:
-            if resp.status_code == 404:
-                resp.read()
-                raise RuntimeError(
-                    f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
-                )
-            if resp.status_code >= 400:
-                err_body = resp.read().decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"Lỗi Ollama ({resp.status_code}): {err_body}")
-
-            deadline = time.monotonic() + total_timeout
-            for raw_line in resp.iter_lines():
-                if stop_event and stop_event.is_set():
-                    raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
-                if time.monotonic() > deadline:
-                    raise OllamaTimeoutError(
-                        f"Ollama mất quá nhiều thời gian cho '{model}' (vượt giới hạn {int(total_timeout)}s mỗi đoạn; "
-                        f"chờ token tối đa {int(stall_timeout)}s). Hãy thử giảm độ dài đoạn, dùng mô hình nhẹ hơn, "
-                        f"hoặc tăng OLLAMA_TIMEOUT_SECONDS trong .env."
+        for _think_try in range(2):
+            parts.clear()
+            thinking_chars = 0
+            retry_without_think = False
+            with client.stream("POST", chat_url, json=payload) as resp:
+                if resp.status_code == 404:
+                    resp.read()
+                    raise RuntimeError(
+                        f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
                     )
-                if not raw_line:
-                    continue
-                try:
-                    obj = json.loads(raw_line)
-                except json.JSONDecodeError:
-                    continue
+                if resp.status_code >= 400:
+                    err_body = resp.read().decode("utf-8", errors="replace").strip()
+                    if (
+                        "think" in payload
+                        and _think_try == 0
+                        and ("does not support thinking" in err_body.lower() or "unknown field" in err_body.lower())
+                    ):
+                        payload.pop("think", None)
+                        retry_without_think = True
+                    else:
+                        raise RuntimeError(f"Lỗi Ollama ({resp.status_code}): {err_body}")
 
-                if obj.get("error"):
-                    err_msg = str(obj["error"])
-                    if "not found" in err_msg.lower():
-                        raise RuntimeError(
-                            f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
-                        )
-                    raise RuntimeError(f"Lỗi Ollama: {err_msg}")
+                if not retry_without_think:
+                    deadline = time.monotonic() + total_timeout
+                    for raw_line in resp.iter_lines():
+                        if stop_event and stop_event.is_set():
+                            raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
+                        if time.monotonic() > deadline:
+                            raise OllamaTimeoutError(
+                                f"Ollama mất quá nhiều thời gian cho '{model}' (vượt giới hạn {int(total_timeout)}s mỗi đoạn; "
+                                f"chờ token tối đa {int(stall_timeout)}s). Hãy thử giảm độ dài đoạn, dùng mô hình nhẹ hơn, "
+                                f"hoặc tăng OLLAMA_TIMEOUT_SECONDS trong .env."
+                            )
+                        if not raw_line:
+                            continue
+                        try:
+                            obj = json.loads(raw_line)
+                        except json.JSONDecodeError:
+                            continue
 
-                msg_obj = obj.get("message") or {}
-                delta = msg_obj.get("content") or ""
-                if delta:
-                    parts.append(delta)
-                    if on_token:
-                        on_token(delta)
+                        if obj.get("error"):
+                            err_msg = str(obj["error"])
+                            if "not found" in err_msg.lower():
+                                raise RuntimeError(
+                                    f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
+                                )
+                            raise RuntimeError(f"Lỗi Ollama: {err_msg}")
 
-                if obj.get("done"):
-                    break
+                        msg_obj = obj.get("message") or {}
+                        thinking_delta = msg_obj.get("thinking") or ""
+                        if thinking_delta:
+                            thinking_chars += len(thinking_delta)
+                        delta = msg_obj.get("content") or ""
+                        if delta:
+                            parts.append(delta)
+                            if on_token:
+                                on_token(delta)
+
+                        if obj.get("done"):
+                            break
+            if not retry_without_think:
+                break
     except InterruptedError:
         raise
     except OllamaTimeoutError:
@@ -600,8 +656,29 @@ def _call_ollama_native(
 
     content = "".join(parts)
     if not content:
+        if thinking_chars > 0:
+            raise RuntimeError(
+                f"Mô hình '{model}' đã dùng hết giới hạn token cho phần suy nghĩ (thinking) nên chưa xuất nội dung trả lời."
+            )
         raise RuntimeError("Mô hình Ollama trả về nội dung rỗng.")
     return content
+
+
+def _build_retry_sampling(
+    sampling_options: Optional[dict[str, Any]],
+    attempt: int,
+) -> dict[str, Any]:
+    """Bump local Ollama seed and temperature slightly on retries so truncation is not repeated verbatim."""
+    attempt_sampling = dict(sampling_options or {})
+    runtime_cfg = get_ollama_runtime_config()
+    base_seed = attempt_sampling.get("seed")
+    if base_seed is None:
+        base_seed = runtime_cfg.get("seed")
+    if base_seed is not None and int(base_seed) >= 0:
+        attempt_sampling["seed"] = int(base_seed) + attempt
+    base_temp = float(attempt_sampling.get("temperature", runtime_cfg["temperature"]))
+    attempt_sampling["temperature"] = max(base_temp, 0.35)
+    return attempt_sampling
 
 
 def translate_chunk_with_retry(
@@ -631,15 +708,16 @@ def translate_chunk_with_retry(
     if not api_key.strip() and not base_url.strip():
         raise ValueError("Chưa cung cấp API Key cho mô hình AI.")
 
+    normalized_chunk = _normalize_blank_lines(source_chunk)
     profile = get_prompt_profile(prompt_profile)
     eff_glossary = profile.supports_glossary if include_glossary is None else (bool(include_glossary) and profile.supports_glossary)
     eff_footnotes = bool(include_footnotes) and profile.supports_footnotes
-    glossary_text = _format_glossary(glossary, source_chunk=source_chunk) if eff_glossary else ""
+    glossary_text = _format_glossary(glossary, source_chunk=normalized_chunk) if eff_glossary else ""
     prompt_payload = profile.build_chunk_prompt(
         genre=genre,
         include_footnotes=eff_footnotes,
         title=title,
-        source_chunk=source_chunk,
+        source_chunk=normalized_chunk,
         glossary_text=glossary_text,
         source_lang=source_lang,
         custom_notes=custom_notes,
@@ -658,15 +736,7 @@ def translate_chunk_with_retry(
             on_attempt_start(attempt)
         attempt_sampling = sampling_options
         if attempt > 0 and is_local_ollama:
-            attempt_sampling = dict(sampling_options or {})
-            runtime_cfg = get_ollama_runtime_config()
-            base_seed = attempt_sampling.get("seed")
-            if base_seed is None:
-                base_seed = runtime_cfg.get("seed")
-            if base_seed is not None and int(base_seed) >= 0:
-                attempt_sampling["seed"] = int(base_seed) + attempt
-            base_temp = float(attempt_sampling.get("temperature", runtime_cfg["temperature"]))
-            attempt_sampling["temperature"] = max(base_temp, 0.35)
+            attempt_sampling = _build_retry_sampling(sampling_options, attempt)
 
         raw = _invoke_llm(
             provider=provider,
@@ -676,7 +746,7 @@ def translate_chunk_with_retry(
             system_prompt=prompt_payload.system_prompt,
             user_prompt=prompt_payload.user_prompt,
             sampling_options=attempt_sampling,
-            source_chunk=source_chunk,
+            source_chunk=normalized_chunk,
             source_lang=source_lang,
             is_title=False,
             stop_event=stop_event,
@@ -688,7 +758,7 @@ def translate_chunk_with_retry(
             include_footnotes=include_footnotes,
         )
         invalid_reason = validate_chunk_translation(
-            source_chunk,
+            normalized_chunk,
             parsed.translated_text,
             source_lang=source_lang,
         )
@@ -940,6 +1010,175 @@ def translate_book_metadata(
     return _execute_with_retry(_run_meta, max_retries=meta_retries, stop_event=stop_event)
 
 
+def _align_source_slice(src_paras: list[str], start: int, end: int, total_draft: int) -> str:
+    """Align paragraph slice [start, end) of the Vietnamese draft back to the Chinese source paragraphs."""
+    if not src_paras:
+        return ""
+    if len(src_paras) == total_draft:
+        return "\n\n".join(src_paras[start:end])
+    s_idx = max(0, int(start * len(src_paras) / max(1, total_draft)) - 1)
+    e_idx = min(len(src_paras), int(math.ceil(end * len(src_paras) / max(1, total_draft))) + 1)
+    return "\n\n".join(src_paras[s_idx:e_idx])
+
+
+def _split_polish_batches(
+    draft_paras: list[str],
+    src_paras: list[str],
+    max_chars: int,
+) -> list[tuple[str, str]]:
+    """Group draft paragraphs into size-capped batches paired with aligned source paragraphs."""
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    cur_len = 0
+    for idx, para in enumerate(draft_paras):
+        add_len = len(para) + (2 if idx > start else 0)
+        if idx > start and cur_len + add_len > max_chars:
+            ranges.append((start, idx))
+            start = idx
+            cur_len = len(para)
+        else:
+            cur_len += add_len
+    if start < len(draft_paras):
+        ranges.append((start, len(draft_paras)))
+    total_draft = len(draft_paras)
+    return [
+        ("\n\n".join(draft_paras[s:e]), _align_source_slice(src_paras, s, e, total_draft))
+        for s, e in ranges
+    ]
+
+
+def polish_vietnamese_translation(
+    *,
+    draft_text: str,
+    provider: str,
+    model: str,
+    base_url: str,
+    api_key: str,
+    source_text: str = "",
+    source_lang: str = "zh",
+    genre: str = "auto",
+    custom_notes: str = "",
+    previous_tail: str = "",
+    sampling_options: Optional[dict[str, Any]] = None,
+    stop_event: Optional[threading.Event] = None,
+    on_token: Optional[Callable[[str], None]] = None,
+    _split_depth: int = 1,
+    _allow_batching: bool = True,
+) -> str:
+    """Pass 2 editor: cross-check source to convert Pinyin/mistranslated names to Hán Việt, unify pronouns, and polish flow."""
+    clean_draft = _normalize_blank_lines(draft_text)
+    if not clean_draft:
+        return clean_draft
+    if not api_key.strip() and not base_url.strip():
+        raise ValueError("Chưa cung cấp API Key cho mô hình nhuận sắc Pass 2.")
+
+    clean_source = _normalize_blank_lines(source_text)
+    is_local_ollama = provider != "gemini" and is_local_ollama_url(base_url)
+    draft_paras = [p for p in re.split(r"\n+", clean_draft) if p.strip()]
+    src_paras = [p for p in re.split(r"\n+", clean_source) if p.strip()]
+
+    def _run_batches(
+        batches: list[tuple[str, str]],
+        *,
+        child_split_depth: int,
+    ) -> str:
+        polished_parts: list[str] = []
+        running_tail = previous_tail
+        for idx, (b_draft, b_source) in enumerate(batches):
+            if idx > 0 and on_token and is_local_ollama:
+                on_token("\n\n")
+            part = polish_vietnamese_translation(
+                draft_text=b_draft,
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
+                source_text=b_source,
+                source_lang=source_lang,
+                genre=genre,
+                custom_notes=custom_notes,
+                previous_tail=running_tail,
+                sampling_options=sampling_options,
+                stop_event=stop_event,
+                on_token=on_token,
+                _split_depth=child_split_depth,
+                _allow_batching=False,
+            )
+            polished_parts.append(part)
+            running_tail = part[-300:]
+        return "\n\n".join(p for p in polished_parts if p)
+
+    # Local small models (e.g. gemma3:4b) tend to drop late paragraphs when polishing long multi-paragraph bilingual inputs at once.
+    if _allow_batching and is_local_ollama and len(clean_draft) > 850 and len(draft_paras) >= 4:
+        batches = _split_polish_batches(draft_paras, src_paras, max_chars=750)
+        if len(batches) >= 2:
+            return _run_batches(batches, child_split_depth=_split_depth)
+
+    prompt_payload = build_polish_prompt(
+        draft_text=clean_draft,
+        source_text=clean_source,
+        source_lang=source_lang,
+        genre=genre,
+        custom_notes=custom_notes,
+        previous_tail=previous_tail,
+    )
+
+    def _run_polish(attempt: int) -> str:
+        attempt_sampling = sampling_options
+        if attempt > 0 and is_local_ollama:
+            attempt_sampling = _build_retry_sampling(sampling_options, attempt)
+        raw = _invoke_llm(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key=api_key,
+            system_prompt=prompt_payload.system_prompt,
+            user_prompt=prompt_payload.user_prompt,
+            sampling_options=attempt_sampling,
+            source_chunk=clean_draft,
+            source_lang="vi_convert",
+            is_title=False,
+            stop_event=stop_event,
+            on_token=on_token if is_local_ollama else None,
+        )
+        cleaned = strip_think_tags(raw)
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", cleaned).strip()
+        cleaned = re.sub(
+            r"^(?:Bản\s+(?:dịch|sửa|nhuận\s+sắc)(?:\s+tiếng\s+Việt)?[:：]\s*|Kết\s+quả[:：]\s*)",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not cleaned:
+            raise RuntimeError("Mô hình Pass 2 trả về nội dung rỗng.")
+        if len(clean_draft) >= 120 and len(cleaned) < max(60, int(len(clean_draft) * 0.78)):
+            raise RuntimeError("Bản nhuận sắc Pass 2 bị cắt cụt so với bản nháp.")
+        cleaned_paras = [p for p in re.split(r"\n+", cleaned) if p.strip()]
+        if len(draft_paras) >= 4 and (
+            len(cleaned_paras) <= len(draft_paras) - 2
+            or (len(cleaned_paras) < len(draft_paras) and len(cleaned) < int(len(clean_draft) * 0.88))
+        ):
+            raise RuntimeError(
+                f"Bản nhuận sắc Pass 2 bị cắt cụt so với bản nháp "
+                f"(nháp: {len(draft_paras)} đoạn, sửa: {len(cleaned_paras)} đoạn)."
+            )
+        return cleaned
+
+    max_retries = 1 if is_local_ollama else 2
+    try:
+        return _execute_with_retry(_run_polish, max_retries=max_retries, stop_event=stop_event)
+    except RuntimeError as exc:
+        if "bị cắt cụt" in str(exc) and _split_depth > 0 and len(draft_paras) >= 2:
+            mid = len(draft_paras) // 2
+            total_draft = len(draft_paras)
+            halves = [
+                ("\n\n".join(draft_paras[:mid]), _align_source_slice(src_paras, 0, mid, total_draft)),
+                ("\n\n".join(draft_paras[mid:]), _align_source_slice(src_paras, mid, total_draft, total_draft)),
+            ]
+            return _run_batches(halves, child_split_depth=_split_depth - 1)
+        raise
+
+
 def translate_text(
     *,
     text: str,
@@ -954,6 +1193,8 @@ def translate_text(
     prompt_profile: str = "literary_llm",
     sampling_options: Optional[dict[str, Any]] = None,
     model_spec: Optional[dict[str, Any]] = None,
+    polish_spec: Optional[dict[str, Any]] = None,
+    polish_api_key: str = "",
     stop_event: Optional[threading.Event] = None,
     on_event: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> dict[str, Any]:
@@ -1035,17 +1276,43 @@ def translate_text(
         )
         if profile.supports_glossary:
             glossary = merge_glossary(glossary, res.glossary_updates)
-        translated_parts.append(res.translated_text)
+
+        final_chunk_text = res.translated_text
+        if polish_spec and prompt_profile == "hunyuan_mt":
+            if on_event:
+                on_event({
+                    "type": "polish_start",
+                    "chunk_index": idx,
+                    "total_chunks": total_chunks,
+                    "polisher_label": polish_spec.get("label", ""),
+                })
+            final_chunk_text = polish_vietnamese_translation(
+                draft_text=res.translated_text,
+                provider=polish_spec["provider"],
+                model=polish_spec["model"],
+                base_url=polish_spec["base_url"],
+                api_key=polish_api_key,
+                source_text=sub,
+                source_lang=effective_lang,
+                genre=genre,
+                custom_notes=custom_notes,
+                previous_tail=previous_tail,
+                sampling_options=polish_spec.get("sampling_options"),
+                stop_event=stop_event,
+                on_token=_on_token if on_event else None,
+            )
+
+        translated_parts.append(final_chunk_text)
         if eff_footnotes and res.footnotes_text.strip():
             footnote_parts.append(res.footnotes_text.strip())
-        previous_tail = res.translated_text[-300:]
+        previous_tail = final_chunk_text[-300:]
 
         if on_event:
             on_event({
                 "type": "chunk_done",
                 "chunk_index": idx,
                 "total_chunks": total_chunks,
-                "chunk_text": res.translated_text,
+                "chunk_text": final_chunk_text,
                 "translated_text": "\n\n".join(translated_parts),
                 "footnotes_text": "\n".join(footnote_parts),
             })

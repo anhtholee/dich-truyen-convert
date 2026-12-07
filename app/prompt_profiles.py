@@ -27,7 +27,7 @@ GENRE_LABELS = {
     "van_hoc": "Văn học / Đời sống / Lịch sử phương Tây (tinh tế, giàu chất văn, tự nhiên)",
 }
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 _PAIR_SEP_RE = re.compile(r"\s*(?:=|＝|->|→|=>)\s*")
 
 
@@ -436,14 +436,104 @@ class LiteraryLLMProfile(PromptProfile):
         return tr_title.strip() or fallback_title, (tr_author.strip() or fallback_author)
 
 
+_ANCIENT_ZH_PRONOUN_PAIRS: list[tuple[str, str]] = [
+    ("我们", "chúng ta"),
+    ("你们", "các ngươi"),
+    ("我", "ta"),
+    ("你", "ngươi"),
+    ("他", "hắn"),
+    ("她", "nàng"),
+]
+
+HUNYUAN_GENRE_PRONOUN_PAIRS: dict[str, list[tuple[str, str]]] = {
+    "tien_hiep": _ANCIENT_ZH_PRONOUN_PAIRS,
+    "kiem_hiep": _ANCIENT_ZH_PRONOUN_PAIRS,
+    "quyen_muu": _ANCIENT_ZH_PRONOUN_PAIRS,
+    "fantasy": [
+        ("我", "ta"),
+        ("你", "ngươi"),
+        ("他", "hắn"),
+        ("她", "nàng"),
+    ],
+}
+
+# Built-in Hán Việt anchors for common webnovel terms that HY-MT1.5 otherwise translates overly literally.
+# Appended after user_pairs + genre_pairs so user custom_notes always win on conflict, and filtered per-chunk.
+HUNYUAN_COMMON_ZH_TERMS: list[tuple[str, str]] = [
+    ("副隊長", "Phó đội trưởng"),
+    ("副队长", "Phó đội trưởng"),
+    ("隊長", "Đội trưởng"),
+    ("队长", "Đội trưởng"),
+    ("組長", "Tổ trưởng"),
+    ("组长", "Tổ trưởng"),
+    ("超能力", "siêu năng lực"),
+    ("異能", "dị năng"),
+    ("异能", "dị năng"),
+    ("靈氣", "linh khí"),
+    ("灵气", "linh khí"),
+    ("副本", "phó bản"),
+    ("系統", "hệ thống"),
+    ("系统", "hệ thống"),
+    ("公會", "công hội"),
+    ("公会", "công hội"),
+    ("任務", "nhiệm vụ"),
+    ("任务", "nhiệm vụ"),
+]
+
+
+def build_polish_prompt(
+    *,
+    draft_text: str,
+    source_text: str = "",
+    source_lang: str = "zh",
+    genre: str = "auto",
+    custom_notes: str = "",
+    previous_tail: str = "",
+) -> PromptPayload:
+    """Build a compact Pass 2 editing prompt to refine Hán Việt names, danh xưng, and webnovel flow."""
+    genre_hint = f" Văn phong ưu tiên: {GENRE_LABELS[genre]}." if (genre and genre != "auto" and genre in GENRE_LABELS) else ""
+    has_zh_source = bool((source_text or "").strip()) and source_lang == "zh"
+    if has_zh_source:
+        name_rule = (
+            "1) Đối chiếu bản gốc tiếng Trung để chuyển TOÀN BỘ tên người/địa danh bị để Pinyin hoặc dịch sai "
+            "(vd: Zhang San → Trương Tam) sang âm Hán Việt chuẩn, trừ khi quy tắc riêng ghi khác. "
+        )
+    else:
+        name_rule = "1) Chuẩn hóa tên riêng sang âm Hán Việt thống nhất theo quy tắc (nếu có). "
+
+    system_prompt = (
+        "Bạn là biên tập viên tiểu thuyết mạng tiếng Việt. Hãy biên tập và nhuận sắc bản dịch theo 4 yêu cầu:"
+        f"{genre_hint} "
+        f"{name_rule}"
+        "2) Thống nhất danh xưng/xưng hô đúng vai vế trong ngữ cảnh (không lẫn lộn bạn/cậu trong cùng quan hệ); "
+        "TUYỆT ĐỐI KHÔNG tự ý thay thế đại từ (anh ta/cô ta/hắn/y) bằng tên nhân vật hay tên truyện nếu câu gốc không viết tên đó. "
+        "3) Sửa cụm từ dịch thô/sát chữ sang khẩu ngữ Việt tự nhiên và từ Hán Việt chuẩn truyện "
+        "(vd: Trưởng đội → Đội trưởng, khả năng siêu nhiên → siêu năng lực, Đã nhận được [收到] → Rõ/Đã rõ). "
+        "4) Giữ nguyên toàn bộ tình tiết, chủ ngữ và lời thoại; không thêm tên riêng không có trong bản gốc; "
+        "chỉ trả về DUY NHẤT văn bản tiếng Việt đã biên tập, không giải thích."
+    )
+    parts: list[str] = []
+    filter_target = source_text.strip() if has_zh_source else draft_text
+    filter_lang = source_lang if has_zh_source else "vi_convert"
+    filtered_notes = filter_custom_notes_for_text(custom_notes, filter_target, filter_lang)
+    if filtered_notes:
+        parts.append(f"Quy tắc tên nhân vật & xưng hô bắt buộc (chỉ áp dụng khi xuất hiện trong đoạn):\n{filtered_notes}")
+    if (previous_tail or "").strip():
+        parts.append(f"Mạch văn trước (chỉ tham khảo xưng hô, không viết lại):\n{previous_tail.strip()[-220:]}")
+    if has_zh_source:
+        parts.append(f"Văn bản gốc tiếng Trung (để đối chiếu tên riêng Hán Việt & sắc thái):\n{source_text.strip()}")
+    parts.append(f"Bản dịch nháp cần biên tập:\n{draft_text}")
+    return PromptPayload(system_prompt=system_prompt, user_prompt="\n\n".join(parts))
+
+
 class HunyuanMTProfile(PromptProfile):
-    """Strict Tencent HY-MT1.5 user-only template with native Terminology Intervention."""
+    """Strict Tencent HY-MT1.5 user-only template with Terminology Intervention & Contextual Translation."""
 
     name = "hunyuan_mt"
     needs_separate_chapter_title_call = True
     supports_glossary = False
     supports_footnotes = False
-    supports_genre = False
+    supports_genre = True
 
     def _build_strict_user_prompt(
         self,
@@ -451,9 +541,44 @@ class HunyuanMTProfile(PromptProfile):
         source_text: str,
         source_lang: str,
         custom_notes: str,
+        genre: str = "auto",
+        previous_tail: str = "",
     ) -> str:
-        all_pairs = parse_terminology_pairs(custom_notes)
-        matched_pairs = filter_terminology_for_text(all_pairs, source_text, source_lang)
+        user_pairs = parse_terminology_pairs(custom_notes)
+        genre_pairs = HUNYUAN_GENRE_PRONOUN_PAIRS.get(genre, []) if source_lang == "zh" else []
+        common_pairs = HUNYUAN_COMMON_ZH_TERMS if source_lang == "zh" else []
+        combined_pairs = user_pairs + genre_pairs + common_pairs
+        matched_pairs = filter_terminology_for_text(combined_pairs, source_text, source_lang)
+        context = (previous_tail or "").strip()[-240:]
+
+        if source_lang == "zh":
+            if context and matched_pairs:
+                glossary_lines = "\n".join(f"{src} 翻译成 {dst}" for src, dst in matched_pairs)
+                return (
+                    f"{context}\n"
+                    f"参考下面的翻译：\n"
+                    f"{glossary_lines}\n"
+                    f"参考上面的信息，把下面的文本翻译为越南语，注意不需要翻译上文，只需要输出翻译后的结果，不要额外解释：\n"
+                    f"{source_text}"
+                )
+            if context:
+                return (
+                    f"{context}\n"
+                    "参考上面的信息，把下面的文本翻译为越南语，注意不需要翻译上文，也不要额外解释：\n"
+                    f"{source_text}"
+                )
+            if matched_pairs:
+                glossary_lines = "\n".join(f"{src} 翻译成 {dst}" for src, dst in matched_pairs)
+                return (
+                    f"参考下面的翻译：\n"
+                    f"{glossary_lines}\n"
+                    f"将以下文本翻译为越南语，注意只需要输出翻译后的结果，不要额外解释：\n"
+                    f"{source_text}"
+                )
+            return (
+                "将以下文本翻译为越南语，注意只需要输出翻译后的结果，不要额外解释：\n"
+                f"{source_text}"
+            )
 
         if matched_pairs:
             glossary_lines = "\n".join(f"{src} 翻译成 {dst}" for src, dst in matched_pairs)
@@ -464,9 +589,10 @@ class HunyuanMTProfile(PromptProfile):
                 f"{source_text}"
             )
 
-        if source_lang == "zh":
+        if context:
             return (
-                "将以下文本翻译为越南语，注意只需要输出翻译后的结果，不要额外解释：\n"
+                f"{context}\n"
+                "Translate the following segment into Vietnamese based on the context above without translating the context or adding explanation.\n"
                 f"{source_text}"
             )
 
@@ -494,6 +620,8 @@ class HunyuanMTProfile(PromptProfile):
             source_text=source_chunk,
             source_lang=source_lang,
             custom_notes=custom_notes,
+            genre=genre,
+            previous_tail=previous_tail,
         )
         return PromptPayload(system_prompt=None, user_prompt=user_prompt)
 
@@ -580,18 +708,22 @@ class CompactLocalLLMProfile(PromptProfile):
             "Biên tập viên convert Trung - Việt. Chuyển thành tiếng Việt mượt, bỏ từ thừa "
             "(đích, địa, liễu, tại, bả, một cái...), đảo ngữ pháp thuần Việt, giữ đủ ý/tên riêng. Chỉ trả về văn bản đã sửa.",
         )
+        filtered_notes = filter_custom_notes_for_text(custom_notes, source_chunk, source_lang)
+        notes_rule = " Tuân thủ tuyệt đối 'Quy tắc tên riêng' (ưu tiên hơn cách tự dịch)." if filtered_notes else ""
         if genre and genre != "auto" and genre in GENRE_LABELS:
-            system_prompt = f"{base_system} Văn phong: {GENRE_LABELS[genre]}."
+            system_prompt = f"{base_system}{notes_rule} Văn phong: {GENRE_LABELS[genre]}."
         else:
-            system_prompt = base_system
+            system_prompt = f"{base_system}{notes_rule}"
 
         parts: list[str] = []
-        filtered_notes = filter_custom_notes_for_text(custom_notes, source_chunk, source_lang)
         if filtered_notes:
-            parts.append(f"Quy tắc tên riêng:\n{filtered_notes}")
+            parts.append(f"Quy tắc tên riêng (BẮT BUỘC giữ đúng):\n{filtered_notes}")
         if (previous_tail or "").strip():
             parts.append(f"Mạch văn trước (không dịch lại):\n{previous_tail.strip()[-180:]}")
-        parts.append(source_chunk)
+        if parts:
+            parts.append(f"Văn bản cần dịch:\n{source_chunk}")
+        else:
+            parts.append(source_chunk)
         return PromptPayload(system_prompt=system_prompt, user_prompt="\n\n".join(parts))
 
     def parse_chunk_response(

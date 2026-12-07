@@ -156,6 +156,7 @@ class JobStorage:
                     model TEXT NOT NULL,
                     base_url TEXT NOT NULL DEFAULT '',
                     model_preset TEXT NOT NULL DEFAULT 'default',
+                    polish_mode TEXT NOT NULL DEFAULT '',
                     source_lang TEXT NOT NULL DEFAULT 'vi_convert',
                     genre TEXT NOT NULL DEFAULT 'auto',
                     include_footnotes INTEGER NOT NULL DEFAULT 1,
@@ -204,6 +205,7 @@ class JobStorage:
                 ("jobs", "original_author", "TEXT NOT NULL DEFAULT ''"),
                 ("jobs", "title_translated", "INTEGER NOT NULL DEFAULT 0"),
                 ("jobs", "model_preset", "TEXT NOT NULL DEFAULT 'default'"),
+                ("jobs", "polish_mode", "TEXT NOT NULL DEFAULT ''"),
                 ("jobs", "selected_units_json", "TEXT NOT NULL DEFAULT ''"),
                 ("jobs", "skipped_units_json", "TEXT NOT NULL DEFAULT ''"),
                 ("chapters", "partial_state_json", "TEXT NOT NULL DEFAULT ''"),
@@ -293,6 +295,7 @@ class JobStorage:
         d["original_author"] = d.get("original_author") or d.get("author") or ""
         d["custom_notes"] = d.get("custom_notes") or ""
         d["model_preset"] = d.get("model_preset") or "default"
+        d["polish_mode"] = d.get("polish_mode") or ""
         selected_units = _parse_int_list_json(d.get("selected_units_json"))
         skipped_units = _parse_int_list_json(d.get("skipped_units_json"))
         d["selected_units"] = selected_units
@@ -470,6 +473,7 @@ class JobStorage:
         model: Optional[str] = None,
         base_url: Optional[str] = None,
         model_preset: Optional[str] = None,
+        polish_mode: Optional[str] = None,
         started_at: Optional[str] = None,
         finished_at: Optional[str] = None,
     ) -> None:
@@ -491,6 +495,7 @@ class JobStorage:
             "model": model,
             "base_url": base_url,
             "model_preset": model_preset,
+            "polish_mode": polish_mode,
             "started_at": started_at,
             "finished_at": finished_at,
         }
