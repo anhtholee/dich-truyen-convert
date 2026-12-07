@@ -12,6 +12,73 @@ from app.config import DB_PATH
 from app.models import ParsedDocument, SplitResult
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
+_RANGE_TOKEN_RE = re.compile(r"^(\d+)(?:\s*[-–—]\s*(\d+))?$")
+
+
+def parse_chapter_selection(spec: str, total_units: int) -> list[int]:
+    """Parse expressions like '1-3', '1-3, 5, 6, 7', or '5' into a sorted unique list of 1-based indices."""
+    clean = (spec or "").strip()
+    if not clean:
+        raise ValueError("Vui lòng nhập số chương/mục cần dịch (VD: 1-3, 5, 6, 7 hoặc 4).")
+    if total_units < 1:
+        raise ValueError("Truyện không có chương/mục hợp lệ để chọn.")
+
+    tokens = [tok.strip() for tok in re.split(r"[,;，；]+", clean) if tok.strip()]
+    if not tokens:
+        raise ValueError("Vui lòng nhập số chương/mục cần dịch (VD: 1-3, 5, 6, 7 hoặc 4).")
+
+    selected: set[int] = set()
+    for tok in tokens:
+        m = _RANGE_TOKEN_RE.fullmatch(tok)
+        if not m:
+            raise ValueError(
+                f"Định dạng khoảng chọn không hợp lệ: '{tok}'. Chỉ hỗ trợ số đơn hoặc khoảng (VD: 1-3, 5, 6, 7)."
+            )
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) is not None else start
+        if start < 1 or end < 1:
+            raise ValueError(f"Số chương/mục phải từ 1 trở lên (không hợp lệ: '{tok}').")
+        if start > end:
+            raise ValueError(
+                f"Khoảng không hợp lệ '{tok}': số bắt đầu ({start}) phải nhỏ hơn hoặc bằng số kết thúc ({end})."
+            )
+        if end > total_units:
+            raise ValueError(
+                f"Mục {end} vượt quá tổng số mục của truyện ({total_units})."
+            )
+        selected.update(range(start, end + 1))
+
+    return sorted(selected)
+
+
+def _parse_int_list_json(raw: Optional[str]) -> list[int]:
+    clean = (raw or "").strip()
+    if not clean:
+        return []
+    try:
+        parsed = json.loads(clean)
+        if isinstance(parsed, list):
+            return sorted({int(x) for x in parsed if int(x) >= 1})
+    except Exception:
+        pass
+    return []
+
+
+def format_unit_ranges(units: Iterable[int]) -> str:
+    """Format sorted/unsorted 1-based chapter indices compactly, e.g. [1,2,3,5,6,7] -> '1-3, 5-7'."""
+    ordered = sorted({int(u) for u in units if int(u) >= 1})
+    if not ordered:
+        return ""
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for num in ordered[1:]:
+        if num == prev + 1:
+            prev = num
+        else:
+            ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+            start = prev = num
+    ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ", ".join(ranges)
 
 
 def count_words_and_tokens(texts: Iterable[str]) -> tuple[int, int]:
@@ -81,6 +148,8 @@ class JobStorage:
                     has_chapters INTEGER NOT NULL,
                     total_units INTEGER NOT NULL,
                     target_units INTEGER NOT NULL,
+                    selected_units_json TEXT NOT NULL DEFAULT '',
+                    skipped_units_json TEXT NOT NULL DEFAULT '',
                     completed_units INTEGER NOT NULL DEFAULT 0,
                     current_unit INTEGER NOT NULL DEFAULT 0,
                     provider TEXT NOT NULL,
@@ -135,6 +204,8 @@ class JobStorage:
                 ("jobs", "original_author", "TEXT NOT NULL DEFAULT ''"),
                 ("jobs", "title_translated", "INTEGER NOT NULL DEFAULT 0"),
                 ("jobs", "model_preset", "TEXT NOT NULL DEFAULT 'default'"),
+                ("jobs", "selected_units_json", "TEXT NOT NULL DEFAULT ''"),
+                ("jobs", "skipped_units_json", "TEXT NOT NULL DEFAULT ''"),
                 ("chapters", "partial_state_json", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 try:
@@ -222,6 +293,24 @@ class JobStorage:
         d["original_author"] = d.get("original_author") or d.get("author") or ""
         d["custom_notes"] = d.get("custom_notes") or ""
         d["model_preset"] = d.get("model_preset") or "default"
+        selected_units = _parse_int_list_json(d.get("selected_units_json"))
+        skipped_units = _parse_int_list_json(d.get("skipped_units_json"))
+        d["selected_units"] = selected_units
+        d["skipped_units"] = skipped_units
+        if selected_units:
+            skipped_set = set(skipped_units)
+            effective_selected = [u for u in selected_units if u not in skipped_set]
+            if effective_selected:
+                placeholders = ",".join("?" for _ in effective_selected)
+                cnt_row = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM chapters WHERE job_id = ? AND status = 'completed' AND unit_index IN ({placeholders})",
+                    [d["id"], *effective_selected],
+                ).fetchone()
+                d["selected_completed_units"] = int(cnt_row["cnt"]) if cnt_row else 0
+            else:
+                d["selected_completed_units"] = 0
+        else:
+            d["selected_completed_units"] = int(d.get("completed_units") or 0)
         try:
             d["glossary"] = json.loads(d["glossary_json"] or "{}")
         except json.JSONDecodeError:
@@ -273,7 +362,7 @@ class JobStorage:
             rows = conn.execute(
                 """
                 SELECT id, filename, title, source_format, split_mode, has_chapters,
-                       total_units, target_units, completed_units, current_unit,
+                       total_units, target_units, selected_units_json, skipped_units_json, completed_units, current_unit,
                        provider, model, source_lang, genre, include_footnotes, status, status_message,
                        error_message, created_at, updated_at
                 FROM jobs
@@ -287,6 +376,24 @@ class JobStorage:
                 d = dict(r)
                 d["has_chapters"] = bool(d["has_chapters"])
                 d["include_footnotes"] = bool(d["include_footnotes"])
+                selected_units = _parse_int_list_json(d.pop("selected_units_json", ""))
+                skipped_units = _parse_int_list_json(d.pop("skipped_units_json", ""))
+                d["selected_units"] = selected_units
+                d["skipped_units"] = skipped_units
+                if selected_units:
+                    skipped_set = set(skipped_units)
+                    effective_selected = [u for u in selected_units if u not in skipped_set]
+                    if effective_selected:
+                        placeholders = ",".join("?" for _ in effective_selected)
+                        cnt_row = conn.execute(
+                            f"SELECT COUNT(*) AS cnt FROM chapters WHERE job_id = ? AND status = 'completed' AND unit_index IN ({placeholders})",
+                            [d["id"], *effective_selected],
+                        ).fetchone()
+                        d["selected_completed_units"] = int(cnt_row["cnt"]) if cnt_row else 0
+                    else:
+                        d["selected_completed_units"] = 0
+                else:
+                    d["selected_completed_units"] = int(d.get("completed_units") or 0)
                 out.append(d)
             return out
 
@@ -356,6 +463,8 @@ class JobStorage:
         current_unit: Optional[int] = None,
         completed_units: Optional[int] = None,
         target_units: Optional[int] = None,
+        selected_units: Optional[list[int]] = None,
+        skipped_units: Optional[list[int]] = None,
         glossary: Optional[dict[str, Any]] = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
@@ -395,6 +504,14 @@ class JobStorage:
         if glossary is not None:
             fields.append("glossary_json = ?")
             values.append(json.dumps(glossary, ensure_ascii=False))
+        if selected_units is not None:
+            cleaned_sel = sorted({int(u) for u in selected_units if int(u) >= 1})
+            fields.append("selected_units_json = ?")
+            values.append(json.dumps(cleaned_sel) if cleaned_sel else "")
+        if skipped_units is not None:
+            cleaned_skip = sorted({int(u) for u in skipped_units if int(u) >= 1})
+            fields.append("skipped_units_json = ?")
+            values.append(json.dumps(cleaned_skip) if cleaned_skip else "")
 
         values.append(job_id)
         sql = f"UPDATE jobs SET {', '.join(fields)} WHERE id = ?"
@@ -449,10 +566,12 @@ class JobStorage:
         """Audit all chapters in SQL without loading full text, detecting gaps and broken outputs."""
         with self._lock, self._connect() as conn:
             job_row = conn.execute(
-                "SELECT source_lang FROM jobs WHERE id = ?",
+                "SELECT source_lang, skipped_units_json FROM jobs WHERE id = ?",
                 (job_id,),
             ).fetchone()
             source_lang = (job_row["source_lang"] if job_row else "vi_convert") or "vi_convert"
+            skipped_units = _parse_int_list_json(job_row["skipped_units_json"] if job_row else "")
+            skipped_set = set(skipped_units)
             rows = conn.execute(
                 """
                 SELECT unit_index, title, status, error_message,
@@ -489,7 +608,7 @@ class JobStorage:
                 elif has_tr_tag > 0 or has_gl_tag > 0:
                     broken_reason = "Lẫn thẻ kỹ thuật từ AI"
                 elif source_lang == "zh":
-                    if src_len >= 200 and tr_len < max(120, int(src_len * 0.9)):
+                    if src_len >= 200 and tr_len < max(100, int(src_len * 0.6)):
                         broken_reason = "Bản dịch quá ngắn / bị cắt cụt"
                 elif src_len >= 500 and tr_len < max(120, int(src_len * 0.35)):
                     broken_reason = "Bản dịch quá ngắn / bị cắt cụt"
@@ -510,6 +629,8 @@ class JobStorage:
         highest_completed = max(valid_completed_indices) if valid_completed_indices else 0
         missing_in_between: list[dict[str, Any]] = []
         for idx, title, status, err, broken_reason in row_info:
+            if idx in skipped_set:
+                continue
             if idx < highest_completed and idx not in valid_completed_indices:
                 reason = broken_reason or (err if status == "failed" and err else "Chưa dịch")
                 missing_in_between.append(
@@ -523,13 +644,14 @@ class JobStorage:
 
         next_unit = len(rows) + 1
         for idx, _, _, _, _ in row_info:
-            if idx not in valid_completed_indices:
+            if idx not in valid_completed_indices and idx not in skipped_set:
                 next_unit = idx
                 break
 
         return {
             "total_units": len(rows),
             "valid_completed_units": len(valid_completed_indices),
+            "completed_unit_indices": sorted(valid_completed_indices),
             "highest_completed": highest_completed,
             "next_unit": next_unit,
             "missing_in_between": missing_in_between,
@@ -538,8 +660,10 @@ class JobStorage:
         }
 
     def requeue_problem_chapters(self, job_id: str, include_translating: bool = True) -> dict[str, Any]:
-        """Re-queue broken completed chapters and failed/interrupted chapters back to pending."""
+        """Re-queue broken completed chapters and failed/interrupted chapters back to pending (never touching skipped units)."""
         audit = self.audit_chapters(job_id)
+        job = self.get_job(job_id) or {}
+        skipped_set = {int(u) for u in (job.get("skipped_units") or [])}
         requeued_broken: list[int] = []
         now = _utc_now()
         reset_statuses = ("failed", "translating") if include_translating else ("failed",)
@@ -547,6 +671,8 @@ class JobStorage:
         with self._lock, self._connect() as conn:
             for item in audit["broken_completed"]:
                 idx = int(item["unit_index"])
+                if idx in skipped_set:
+                    continue
                 conn.execute(
                     """
                     UPDATE chapters
@@ -559,14 +685,25 @@ class JobStorage:
                 requeued_broken.append(idx)
 
             placeholders = ",".join("?" for _ in reset_statuses)
-            conn.execute(
-                f"""
-                UPDATE chapters
-                SET status = 'pending', retry_count = 0, error_message = '', updated_at = ?
-                WHERE job_id = ? AND status IN ({placeholders})
-                """,
-                [now, job_id, *reset_statuses],
-            )
+            if skipped_set:
+                skip_ph = ",".join("?" for _ in skipped_set)
+                conn.execute(
+                    f"""
+                    UPDATE chapters
+                    SET status = 'pending', retry_count = 0, error_message = '', updated_at = ?
+                    WHERE job_id = ? AND status IN ({placeholders}) AND unit_index NOT IN ({skip_ph})
+                    """,
+                    [now, job_id, *reset_statuses, *sorted(skipped_set)],
+                )
+            else:
+                conn.execute(
+                    f"""
+                    UPDATE chapters
+                    SET status = 'pending', retry_count = 0, error_message = '', updated_at = ?
+                    WHERE job_id = ? AND status IN ({placeholders})
+                    """,
+                    [now, job_id, *reset_statuses],
+                )
 
         completed_count = self.recount_completed(job_id)
         updated_audit = self.audit_chapters(job_id)
@@ -623,7 +760,7 @@ class JobStorage:
                 SET title = CASE WHEN original_title != '' THEN original_title ELSE title END,
                     author = CASE WHEN original_author != '' THEN original_author ELSE author END,
                     title_translated = 0,
-                    completed_units = 0, current_unit = 0, status = 'queued',
+                    completed_units = 0, current_unit = 0, selected_units_json = '', status = 'queued',
                     status_message = 'Đã đặt lại tiến độ. Sẵn sàng dịch lại từ đầu.',
                     error_message = '', glossary_json = '{}',
                     started_at = '', finished_at = '', updated_at = ?

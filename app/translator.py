@@ -220,7 +220,7 @@ def validate_chunk_translation(
             )
         cjk_left = len(_CJK_LANG_RE.findall(tr_clean))
         if cjk_left > max(15, int(len(tr_clean) * 0.15)):
-            return "Bản dịch còn sót nhiều chữ Hán chưa được dịch"
+            return f"Bản dịch còn sót nhiều chữ Hán chưa được dịch (còn {cjk_left} chữ Hán)"
     elif len(src_clean) >= 500 and len(tr_clean) < max(120, int(len(src_clean) * 0.35)):
         return (
             f"Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc "
@@ -626,7 +626,7 @@ def translate_chunk_with_retry(
     on_attempt_start: Optional[Callable[[int], None]] = None,
     include_title: bool = True,
     include_glossary: Optional[bool] = None,
-    _allow_split_recovery: bool = True,
+    _split_depth: int = 2,
 ) -> TranslationChunkResult:
     if not api_key.strip() and not base_url.strip():
         raise ValueError("Chưa cung cấp API Key cho mô hình AI.")
@@ -659,11 +659,14 @@ def translate_chunk_with_retry(
         attempt_sampling = sampling_options
         if attempt > 0 and is_local_ollama:
             attempt_sampling = dict(sampling_options or {})
+            runtime_cfg = get_ollama_runtime_config()
             base_seed = attempt_sampling.get("seed")
             if base_seed is None:
-                base_seed = get_ollama_runtime_config().get("seed")
+                base_seed = runtime_cfg.get("seed")
             if base_seed is not None and int(base_seed) >= 0:
                 attempt_sampling["seed"] = int(base_seed) + attempt
+            base_temp = float(attempt_sampling.get("temperature", runtime_cfg["temperature"]))
+            attempt_sampling["temperature"] = max(base_temp, 0.35)
 
         raw = _invoke_llm(
             provider=provider,
@@ -709,8 +712,10 @@ def translate_chunk_with_retry(
         )
     except RuntimeError as exc:
         src_stripped = (source_chunk or "").strip()
-        if _allow_split_recovery and "Bản dịch quá ngắn" in str(exc) and len(src_stripped) >= 240:
-            half_max = max(160, len(src_stripped) // 2)
+        err_str = str(exc)
+        is_splittable_invalid = ("Bản dịch quá ngắn" in err_str) or ("sót nhiều chữ Hán" in err_str)
+        if _split_depth > 0 and is_splittable_invalid and len(src_stripped) >= 200:
+            half_max = max(140, len(src_stripped) // 2)
             sub_parts = split_long_chapter_for_llm(src_stripped, max_chars=half_max)
             if len(sub_parts) >= 2:
                 if on_attempt_start:
@@ -746,7 +751,7 @@ def translate_chunk_with_retry(
                         on_attempt_start=None,
                         include_title=(include_title and sub_idx == 0),
                         include_glossary=(eff_glossary and sub_idx < len(sub_parts) - 1),
-                        _allow_split_recovery=False,
+                        _split_depth=_split_depth - 1,
                     )
                     if sub_idx == 0 and sub_res.translated_title:
                         sub_title = sub_res.translated_title
