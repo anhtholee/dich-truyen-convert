@@ -25,6 +25,10 @@ OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
 HUNYUAN_MODEL = os.getenv("HUNYUAN_MODEL", "demonbyron/HY-MT1.5-1.8B")
 HUNYUAN_7B_MODEL = os.getenv("HUNYUAN_7B_MODEL", "demonbyron/HY-MT1.5-7B:latest")
 GEMMA_LOCAL_MODEL = os.getenv("GEMMA_LOCAL_MODEL", "gemma3:4b")
+GEMMA4_E2B_MODEL = os.getenv("GEMMA4_E2B_MODEL", "gemma4:e2b")
+GEMMA4_E4B_MODEL = os.getenv("GEMMA4_E4B_MODEL", "gemma4:e4b")
+GEMMA4_12B_MODEL = os.getenv("GEMMA4_12B_MODEL", "gemma4:12b")
+VALID_POLISH_MODES = {"gemma3_4b", "gemma4_e2b", "gemma4_e4b", "gemma4_12b", "default"}
 GEMINI_THINKING_LEVEL = (os.getenv("GEMINI_THINKING_LEVEL", "minimal") or "minimal").strip().lower()
 VALID_GEMINI_THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -239,6 +243,9 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
     hunyuan_model = _read_env_var("HUNYUAN_MODEL", HUNYUAN_MODEL) or "demonbyron/HY-MT1.5-1.8B"
     hunyuan_7b_model = _read_env_var("HUNYUAN_7B_MODEL", HUNYUAN_7B_MODEL) or "demonbyron/HY-MT1.5-7B:latest"
     gemma_model = _read_env_var("GEMMA_LOCAL_MODEL", GEMMA_LOCAL_MODEL) or "gemma3:4b"
+    gemma4_e2b_model = _read_env_var("GEMMA4_E2B_MODEL", GEMMA4_E2B_MODEL) or "gemma4:e2b"
+    gemma4_e4b_model = _read_env_var("GEMMA4_E4B_MODEL", GEMMA4_E4B_MODEL) or "gemma4:e4b"
+    gemma4_12b_model = _read_env_var("GEMMA4_12B_MODEL", GEMMA4_12B_MODEL) or "gemma4:12b"
     ollama_cfg = get_ollama_runtime_config()
     scale = ollama_cfg["chunk_scale"]
     ollama_sampling: dict[str, Any] = {
@@ -294,6 +301,57 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
             "hint": "Chạy local qua Ollama (prompt gọn, tốc độ cao) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh.",
         },
         {
+            "id": "gemma4_e2b",
+            "label": f"Gemma 4 E2B — Ollama Local ({gemma4_e2b_model})",
+            "provider": "openai_compatible",
+            "model": gemma4_e2b_model,
+            "base_url": ollama_url,
+            "prompt_profile": "compact_local_llm",
+            "is_local_ollama": True,
+            "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
+            "supports_genre": True,
+            "supports_footnotes": False,
+            "supports_glossary_extraction": False,
+            "max_chunk_chars": _scaled_chars(1500),
+            "max_chunk_chars_zh": _scaled_chars(1000),
+            "sampling_options": {**ollama_sampling, "think": False},
+            "hint": "Chạy local qua Ollama (Gemma 4 E2B nhẹ & nhanh, tắt thinking) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc, Tiếng Anh và dùng làm Pass 2 cho HY-MT1.5.",
+        },
+        {
+            "id": "gemma4_e4b",
+            "label": f"Gemma 4 E4B — Ollama Local ({gemma4_e4b_model})",
+            "provider": "openai_compatible",
+            "model": gemma4_e4b_model,
+            "base_url": ollama_url,
+            "prompt_profile": "compact_local_llm",
+            "is_local_ollama": True,
+            "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
+            "supports_genre": True,
+            "supports_footnotes": False,
+            "supports_glossary_extraction": False,
+            "max_chunk_chars": _scaled_chars(1500),
+            "max_chunk_chars_zh": _scaled_chars(1000),
+            "sampling_options": {**ollama_sampling, "think": False},
+            "hint": "Chạy local qua Ollama (Gemma 4 E4B chất lượng cao hơn E2B, tắt thinking) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc, Tiếng Anh và dùng làm Pass 2 cho HY-MT1.5.",
+        },
+        {
+            "id": "gemma4_12b",
+            "label": f"Gemma 4 12B — Ollama Local ({gemma4_12b_model}) (khuyên dùng GPU)",
+            "provider": "openai_compatible",
+            "model": gemma4_12b_model,
+            "base_url": ollama_url,
+            "prompt_profile": "compact_local_llm",
+            "is_local_ollama": True,
+            "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
+            "supports_genre": True,
+            "supports_footnotes": False,
+            "supports_glossary_extraction": False,
+            "max_chunk_chars": _scaled_chars(1200),
+            "max_chunk_chars_zh": _scaled_chars(800),
+            "sampling_options": {**ollama_sampling, "think": False},
+            "hint": "Chạy local qua Ollama (Gemma 4 12B chất lượng cao, tắt thinking; khuyên dùng GPU) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc, Tiếng Anh và dùng làm Pass 2 cho HY-MT1.5.",
+        },
+        {
             "id": "hy_mt_1_5",
             "label": f"Hunyuan MT 1.5 1.8B — Ollama Local ({hunyuan_model})",
             "provider": "openai_compatible",
@@ -302,13 +360,13 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
             "prompt_profile": "hunyuan_mt",
             "is_local_ollama": True,
             "supported_source_langs": ["auto", "zh", "en"],
-            "supports_genre": False,
+            "supports_genre": True,
             "supports_footnotes": False,
             "supports_glossary_extraction": False,
             "max_chunk_chars": _scaled_chars(1000),
             "max_chunk_chars_zh": _scaled_chars(800),
             "sampling_options": dict(ollama_sampling),
-            "hint": "Chạy local qua Ollama — chỉ hỗ trợ Tiếng Trung gốc & Tiếng Anh; khóa tên nhân vật bằng định dạng 'Gốc = Tên Việt'.",
+            "hint": "Chạy local qua Ollama — chỉ hỗ trợ Tiếng Trung gốc & Tiếng Anh; tự khóa đại từ theo thể loại cổ trang/tiên hiệp, khóa tên bằng 'Gốc = Tên Việt', có thể bật Pass 2 để chỉnh danh xưng linh hoạt.",
         },
         {
             "id": "hy_mt_1_5_7b",
@@ -319,13 +377,13 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
             "prompt_profile": "hunyuan_mt",
             "is_local_ollama": True,
             "supported_source_langs": ["auto", "zh", "en"],
-            "supports_genre": False,
+            "supports_genre": True,
             "supports_footnotes": False,
             "supports_glossary_extraction": False,
             "max_chunk_chars": _scaled_chars(700),
             "max_chunk_chars_zh": _scaled_chars(500),
             "sampling_options": dict(ollama_sampling),
-            "hint": "Chạy local qua Ollama — bản 7B chất lượng cao hơn (khuyên dùng GPU, chậm trên CPU), chỉ hỗ trợ Tiếng Trung gốc & Tiếng Anh; khóa tên nhân vật bằng định dạng 'Gốc = Tên Việt'.",
+            "hint": "Chạy local qua Ollama — bản 7B chất lượng cao hơn (khuyên dùng GPU, chậm trên CPU), chỉ hỗ trợ Tiếng Trung gốc & Tiếng Anh; khóa tên bằng 'Gốc = Tên Việt', hỗ trợ Pass 2 chỉnh danh xưng.",
         },
     ]
 
