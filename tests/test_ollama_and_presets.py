@@ -154,7 +154,7 @@ class OllamaAndPresetsTests(unittest.TestCase):
         defaults_res = client.get("/api/defaults")
         self.assertEqual(defaults_res.status_code, 200)
         models = defaults_res.json()["models"]
-        self.assertEqual([m["id"] for m in models], ["default", "gemma4_e2b", "gemma4_e4b", "hy_mt_1_5", "hy_mt_1_5_7b"])
+        self.assertEqual([m["id"] for m in models], ["default", "gemma4_e2b", "gemma4_e4b", "hy_mt_1_5"])
         for m in models:
             self.assertNotIn("base_url", m)
             self.assertNotIn("api_key", m)
@@ -176,7 +176,7 @@ class OllamaAndPresetsTests(unittest.TestCase):
         self.assertEqual(blocked_text.status_code, 400)
         self.assertIn("Gemma 4", blocked_text.json()["detail"])
 
-        # 5. Gemma 3 4B & Hunyuan MT 1.5 (1.8B / 7B) use native Ollama /api/chat streaming with options & prompts
+        # 5. Gemma 4 & Hunyuan MT 1.5 (1.8B) use native Ollama /api/chat streaming with options & prompts
         captured_calls = []
 
         def _ollama_handler(method, url, body, client_obj, **kwargs):
@@ -241,25 +241,25 @@ class OllamaAndPresetsTests(unittest.TestCase):
                     "OLLAMA_SEED": "99",
                 },
             ):
-                hy7b_res = client.post(
+                hy_env_res = client.post(
                     "/api/translate-text",
                     json={
-                        "model_preset": "hy_mt_1_5_7b",
+                        "model_preset": "hy_mt_1_5",
                         "source_lang": "zh",
                         "text": "林风缓缓走入山门。",
                         "custom_notes": "林风 = Lâm Phong (nam chính)",
                     },
                 )
-            self.assertEqual(hy7b_res.status_code, 200)
-            self.assertIn("Lâm Phong", hy7b_res.json()["translated_text"])
-            hy7b_call = captured_calls[-1]
-            self.assertEqual(hy7b_call["model"], "demonbyron/HY-MT1.5-7B:latest")
-            self.assertEqual(len(hy7b_call["messages"]), 1)
-            self.assertEqual(hy7b_call["options"]["temperature"], 0.0)
-            self.assertEqual(hy7b_call["options"]["top_p"], 0.6)
-            self.assertEqual(hy7b_call["options"]["top_k"], 10)
-            self.assertEqual(hy7b_call["options"]["seed"], 99)
-            self.assertEqual(hy7b_call["options"]["num_thread"], 6)
+            self.assertEqual(hy_env_res.status_code, 200)
+            self.assertIn("Lâm Phong", hy_env_res.json()["translated_text"])
+            hy_env_call = captured_calls[-1]
+            self.assertEqual(hy_env_call["model"], "demonbyron/HY-MT1.5-1.8B")
+            self.assertEqual(len(hy_env_call["messages"]), 1)
+            self.assertEqual(hy_env_call["options"]["temperature"], 0.0)
+            self.assertEqual(hy_env_call["options"]["top_p"], 0.6)
+            self.assertEqual(hy_env_call["options"]["top_k"], 10)
+            self.assertEqual(hy_env_call["options"]["seed"], 99)
+            self.assertEqual(hy_env_call["options"]["num_thread"], 6)
 
             with patch.dict(os.environ, {"OLLAMA_SEED": "-1"}):
                 hy_text_res = client.post(
@@ -350,11 +350,9 @@ class OllamaAndPresetsTests(unittest.TestCase):
         self.assertTrue(_is_non_retryable_error(RuntimeError("Ollama mất quá nhiều thời gian cho 'hy-mt1.5-7b'")))
 
     def test_ollama_native_timeout_streaming_and_cancelation(self):
-        # 1. Verify CPU-friendly default chunk sizes, "(chậm trên CPU)" hint, and OLLAMA_CHUNK_SCALE=2.0 for GPU users
+        # 1. Verify CPU-friendly default chunk sizes and OLLAMA_CHUNK_SCALE=2.0 for GPU users
         presets_default = {p["id"]: p for p in get_model_presets(("gemini", "gemini-2.5-flash", ""))}
-        self.assertIn("(chậm trên CPU)", presets_default["hy_mt_1_5_7b"]["label"])
-        self.assertEqual(get_max_chunk_chars("zh", presets_default["hy_mt_1_5_7b"]), 500)
-        self.assertEqual(get_max_chunk_chars("en", presets_default["hy_mt_1_5_7b"]), 700)
+        self.assertNotIn("hy_mt_1_5_7b", presets_default)
         self.assertEqual(get_max_chunk_chars("zh", presets_default["hy_mt_1_5"]), 800)
         self.assertEqual(get_max_chunk_chars("en", presets_default["hy_mt_1_5"]), 1000)
         self.assertEqual(get_max_chunk_chars("zh", presets_default["gemma4_e2b"]), 1000)
@@ -362,9 +360,8 @@ class OllamaAndPresetsTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"OLLAMA_CHUNK_SCALE": "2.0"}):
             presets_gpu = {p["id"]: p for p in get_model_presets(("gemini", "gemini-2.5-flash", ""))}
-            self.assertEqual(get_max_chunk_chars("zh", presets_gpu["hy_mt_1_5_7b"]), 1000)
-            self.assertEqual(get_max_chunk_chars("en", presets_gpu["hy_mt_1_5_7b"]), 1400)
             self.assertEqual(get_max_chunk_chars("zh", presets_gpu["hy_mt_1_5"]), 1600)
+            self.assertEqual(get_max_chunk_chars("en", presets_gpu["hy_mt_1_5"]), 2000)
             self.assertEqual(get_max_chunk_chars("zh", presets_gpu["gemma4_e2b"]), 2000)
             self.assertEqual(get_max_chunk_chars("vi_convert", presets_gpu["gemma4_e2b"]), 3000)
 

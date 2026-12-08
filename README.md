@@ -10,7 +10,7 @@
 - **Two translation modes:**
   - **Dịch File Truyện:** Full book/file translation supporting `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, and `.txt` with SQLite progress persistence, partial trial runs (`N` chapters), pause/resume, and export to **PDF** (with clickable TOC bookmarks), **EPUB**, **HTML**, **DOCX**, **PRC**, or **TXT**.
   - **Dịch Văn Bản:** Side-by-side quick text translator (default limit `5,000` words/CJK chars) with live token streaming for local Ollama models, instant cancellation (`Hủy`), `localStorage` draft persistence, copy (including footnotes), and `.txt` download.
-- **Model dropdown selector (Backend-configured):** Switch in the UI between **Gemini** (default frontier model), **Gemma 4 E2B**, **Gemma 4 E4B**, **Hunyuan MT 1.5 1.8B**, and **Hunyuan MT 1.5 7B** running locally via Ollama—no API keys or internal URLs exposed in the frontend. **Gemma 4 E2B**, **Gemma 4 E4B**, and **Gemini** can also run as an optional **Pass 2** editor after `HY-MT1.5`.
+- **Model dropdown selector (Backend-configured):** Switch in the UI between **Gemini** (default frontier model), **Gemma 4 E2B**, **Gemma 4 E4B**, and **Hunyuan MT 1.5 1.8B** running locally via Ollama—no API keys or internal URLs exposed in the frontend. **Gemma 4 E2B**, **Gemma 4 E4B**, and **Gemini** can also run as an optional **Pass 2** editor after `HY-MT1.5`.
 - **Tab-local UI locking while translating:** While a translation is active in either tab, all configuration fields, file/text inputs, history actions, reset, and export buttons in that tab lock automatically (leaving only **Tạm dừng** / **Hủy** active), while still allowing you to switch to the other tab.
 - **Upload & API security hardening:** Enforces streaming upload size limits (`MAX_UPLOAD_MB=100`), magic-byte file signature verification, Zip-slip/Zip-bomb & PalmDOC bomb protection, forced Word COM macro disabling (`AutomationSecurity=3`), backend-only model preset enforcement (closing SSRF), control-char & prompt XML delimiter sanitization, and HTTP security headers (`CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`).
 - **Multi-language auto-detection + manual override:** Automatically detects Hán Việt *convert* (`vi_convert`), raw Chinese (`zh`), or English (`en`), with compatibility checks (for example, guarding `vi_convert` when a Chinese/English-only model like Hunyuan MT 1.5 is selected).
@@ -28,7 +28,7 @@
 - **Hai chế độ dịch:**
   - **Dịch File Truyện:** Hỗ trợ `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, `.txt`; lưu tiến độ từng chương/đoạn vào SQLite, dịch thử `N` mục đầu, tạm dừng/tiếp tục tức thì, và xuất **PDF** (kèm mục lục bấm chuyển trang), **EPUB**, **HTML**, **DOCX**, **PRC**, **TXT**.
   - **Dịch Văn Bản:** Giao diện 2 cột dịch nhanh đoạn văn (giới hạn mặc định `5.000` từ/chữ Hán), hỗ trợ **streaming chữ trực tiếp** với Ollama local, bấm **Hủy** dừng CPU/GPU ngay lập tức, tự lưu nháp trên trình duyệt, sao chép kèm chú giải và tải `.txt`.
-- **Chọn mô hình trực tiếp trên giao diện:** Chuyển đổi nhanh giữa **Gemini** (mặc định), **Gemma 4 E2B**, **Gemma 4 E4B**, **Hunyuan MT 1.5 1.8B** và **Hunyuan MT 1.5 7B** (Ollama local); toàn bộ API key và URL nội bộ chỉ nằm ở backend `.env`. **Gemma 4 E2B**, **Gemma 4 E4B** và **Gemini** cũng có thể dùng làm **Pass 2** nhuận sắc & chỉnh xưng hô cho `HY-MT1.5`.
+- **Chọn mô hình trực tiếp trên giao diện:** Chuyển đổi nhanh giữa **Gemini** (mặc định), **Gemma 4 E2B**, **Gemma 4 E4B** và **Hunyuan MT 1.5 1.8B** (Ollama local); toàn bộ API key và URL nội bộ chỉ nằm ở backend `.env`. **Gemma 4 E2B**, **Gemma 4 E4B** và **Gemini** cũng có thể dùng làm **Pass 2** nhuận sắc & chỉnh xưng hô cho `HY-MT1.5`.
 - **Khóa thao tác trong tab khi đang dịch:** Khi đang dịch ở tab nào, toàn bộ ô cấu hình, nhập liệu, danh sách lịch sử, đặt lại và tải file của tab đó tự động khóa (chỉ giữ lại nút **Tạm dừng** hoặc **Hủy**), nhưng vẫn cho phép chuyển sang tab còn lại để xem hoặc tải bản dịch khác.
 - **Bảo mật file tải lên & API:** Kiểm tra dung lượng theo luồng (`MAX_UPLOAD_MB=100`), xác thực chữ ký magic-byte theo đúng định dạng file, chặn Zip-slip / Zip-bomb / PalmDOC bomb, ép tắt Macro khi đọc `.doc` qua Word COM, chặn SSRF (chỉ nhận `model_preset` ở backend), làm sạch ký tự điều khiển / thẻ XML giả trong prompt, và gắn HTTP Security Headers.
 - **Nhận diện ngôn ngữ tự động + chọn thủ công:** Phân biệt Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh, đồng thời cảnh báo nếu chọn mô hình không hỗ trợ Convert (như Hunyuan MT 1.5).
@@ -55,7 +55,6 @@ Copy `.env.example` to `.env` and fill in the settings you need (all API keys an
 | `GEMMA4_E2B_MODEL` | `gemma4:e2b` | Model tag used by the Gemma 4 E2B Ollama preset |
 | `GEMMA4_E4B_MODEL` | `gemma4:e4b` | Model tag used by the Gemma 4 E4B Ollama preset |
 | `HUNYUAN_MODEL` | `demonbyron/HY-MT1.5-1.8B` | Model tag used by the Hunyuan MT 1.5 1.8B preset |
-| `HUNYUAN_7B_MODEL` | `demonbyron/HY-MT1.5-7B:latest` | Model tag used by the Hunyuan MT 1.5 7B preset |
 | `OLLAMA_TIMEOUT_SECONDS` | `180` | Hard wall-clock timeout (seconds) per chunk; fails fast without timeout retry storms |
 | `OLLAMA_STALL_TIMEOUT_SECONDS` | `60` | Max idle wait (seconds) between streamed tokens |
 | `OLLAMA_NUM_CTX` | `2048` | Baseline context window for Ollama (auto-expands as needed and stabilizes up to `4096` per model to reuse KV cache) |
@@ -180,9 +179,6 @@ ollama pull gemma4:e4b
 
 # Fast Chinese/English -> Vietnamese NMT model
 ollama pull demonbyron/HY-MT1.5-1.8B
-
-# Higher-quality 7B Chinese/English -> Vietnamese NMT model (GPU recommended; slow on CPU)
-ollama pull demonbyron/HY-MT1.5-7B:latest
 ```
 
 > **Note on Hunyuan MT 1.5 (`HY-MT1.5`):** This model uses Tencent's strict prompt template and only supports raw Chinese (`zh`) and English (`en`), not Hán Việt *convert*. To lock character names in **Tên nhân vật & Ghi chú bắt buộc**, use `Source = Target` lines (for example `隗辛 = Ngỗi Tân` or `林风 = Lâm Phong`).
@@ -243,7 +239,7 @@ To add a brand-new item to the **Mô hình dịch** dropdown alongside the exist
 #### Method 3: How to Remove Unused Models from the App
 
 1. **Remove from the main `Mô hình dịch` dropdown ([`app/config.py`](app/config.py)):**
-   - Open `app/config.py`, find `get_model_presets()`, and delete the dictionary entry for the unused preset (for example `gemma3_4b`, `gemma4_12b`, or `hy_mt_1_5_7b`).
+   - Open `app/config.py`, find `get_model_presets()`, and delete the dictionary entry for the unused preset (for example `gemma4_e4b`).
    - **Keep `"default"`** (used as the fallback preset in `resolve_model_preset()`), and keep `"hy_mt_1_5"` if you still override custom `hy-mt` / `hunyuan` model names.
 2. **If the model is also listed in the Pass 2 (`Nhuận sắc & chỉnh xưng hô`) dropdown:**
    - Remove its ID from `VALID_POLISH_MODES` in [`app/config.py`](app/config.py) (e.g. remove `"gemma3_4b"` or `"gemma4_12b"`).
@@ -297,9 +293,9 @@ All local Ollama models share a balanced, deterministic baseline out of the box 
   OLLAMA_TIMEOUT_SECONDS=120
   ```
 - **If you run Ollama on CPU / inside Ubuntu WSL:**
-  - Keep `OLLAMA_CHUNK_SCALE=1.0` (uses smaller CPU-safe chunks: `500` zh chars for `HY-MT1.5-7B`, `800` zh for `HY-MT1.5-1.8B`, `1000` zh for `gemma4:e2b` / `gemma4:e4b`) and `OLLAMA_NUM_CTX=2048`.
+  - Keep `OLLAMA_CHUNK_SCALE=1.0` (uses smaller CPU-safe chunks: `800` zh chars for `HY-MT1.5-1.8B`, `1000` zh for `gemma4:e2b` / `gemma4:e4b`) and `OLLAMA_NUM_CTX=2048`.
   - On modern hybrid Intel CPUs (P-cores + E-cores), set `OLLAMA_NUM_THREADS` in `.env` to your **physical P-core count** so slow E-cores do not bottleneck generation.
-  - If a 7B model exceeds `180s` on CPU, either switch to `HY-MT1.5-1.8B` / `gemma4:e2b` / `gemma4:e4b`, or increase `OLLAMA_TIMEOUT_SECONDS=300`.
+  - If a larger model exceeds `180s` on CPU, either switch to `HY-MT1.5-1.8B` / `gemma4:e2b`, or increase `OLLAMA_TIMEOUT_SECONDS=300`.
 - **Recommended Ollama daemon settings (applies to Ollama server itself, NOT `.env`):**
   - Enable Flash Attention, `q8_0` KV cache quantization (avoid `q4_0` so translation accuracy stays intact), and keep 2 models loaded simultaneously when running **2-pass** (`HY-MT1.5` + `Gemma`) to eliminate model reload swaps:
   - **Windows (PowerShell — set once, then quit & reopen the Ollama tray app):**
