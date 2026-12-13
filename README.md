@@ -9,14 +9,14 @@
 **Key features:**
 - **Two translation modes:**
   - **Dịch File Truyện:** Full book/file translation supporting `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, and `.txt` with SQLite progress persistence, partial trial runs (`N` chapters), pause/resume, and export to **PDF** (with clickable TOC bookmarks), **EPUB**, **HTML**, **DOCX**, **PRC**, or **TXT**.
-  - **Dịch Văn Bản:** Side-by-side quick text translator (default limit `5,000` words/CJK chars) with live token streaming for local Ollama models, instant cancellation (`Hủy`), `localStorage` draft persistence, copy (including footnotes), and `.txt` download.
+  - **Dịch Văn Bản:** Side-by-side quick text translator (default limit `5,000` words/CJK chars) with live token streaming for local Ollama models, instant cancellation (`Hủy`), `sessionStorage` tab-scoped draft persistence, copy (including footnotes), and `.txt` download.
 - **Model dropdown selector (Backend-configured):** Switch in the UI between **Gemini** (default frontier model), **Gemma 4 E2B**, **Gemma 4 E4B**, and **Hunyuan MT 1.5 1.8B** running locally via Ollama—no API keys or internal URLs exposed in the frontend. **Gemma 4 E2B**, **Gemma 4 E4B**, and **Gemini** can also run as an optional **Pass 2** editor after `HY-MT1.5`.
 - **Tab-local UI locking while translating:** While a translation is active in either tab, all configuration fields, file/text inputs, history actions, reset, and export buttons in that tab lock automatically (leaving only **Tạm dừng** / **Hủy** active), while still allowing you to switch to the other tab.
-- **Upload & API security hardening:** Enforces streaming upload size limits (`MAX_UPLOAD_MB=100`), magic-byte file signature verification, Zip-slip/Zip-bomb & PalmDOC bomb protection, forced Word COM macro disabling (`AutomationSecurity=3`), backend-only model preset enforcement (closing SSRF), control-char & prompt XML delimiter sanitization, and HTTP security headers (`CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`).
+- **Upload & API security hardening:** Enforces streaming upload size limits (`MAX_UPLOAD_MB=100`), magic-byte file signature verification, Zip-slip/Zip-bomb & PalmDOC bomb protection, DTD/entity-free XML parsing (`lxml` with `DOCTYPE`/`ENTITY` blocked), forced Word COM macro disabling (`AutomationSecurity=3`), backend-only model preset enforcement (closing SSRF & hiding internal `base_url`), automatic error redaction for secrets/paths, loopback-only default guard with optional `APP_ACCESS_TOKEN`, control-char & prompt XML delimiter sanitization, and HTTP security headers (`CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`).
 - **Multi-language auto-detection + manual override:** Automatically detects Hán Việt *convert* (`vi_convert`), raw Chinese (`zh`), or English (`en`), with compatibility checks (for example, guarding `vi_convert` when a Chinese/English-only model like Hunyuan MT 1.5 is selected).
 - **Character Names & Mandatory Notes + Book Title Translation:** Collapsible **Tên nhân vật & Ghi chú bắt buộc** box on both tabs locks names/pronouns and feeds Hunyuan MT 1.5's native Terminology Intervention (`Source = Target`). Novel titles, authors, and chapter headings are also translated automatically.
 - **Live & final elapsed timer (`Thời gian dịch`):** Tracks translation duration live during execution and records final elapsed time in both tabs.
-- **Smart 3-tier chapter splitting & resilient checkpointing:** Splits by original TOC (`toc`), chapter regex (`regex`), or newline/sentence-aware length chunks (`chunk`), saving sub-chunk progress and SHA-256 checksums in `data/jobs.db` for seamless resume.
+- **Smart 3-tier chapter splitting & resilient checkpointing:** Splits by original TOC (`toc`), chapter regex (`regex`), or newline/sentence-aware length chunks (`chunk`), saving sub-chunk progress plus both raw file SHA-256 and parsed-content fingerprints in `data/jobs.db` so reloading the same book (even if re-packed) always resumes exact translated progress.
 
 ---
 
@@ -30,7 +30,7 @@
   - **Dịch Văn Bản:** Giao diện 2 cột dịch nhanh đoạn văn (giới hạn mặc định `5.000` từ/chữ Hán), hỗ trợ **streaming chữ trực tiếp** với Ollama local, bấm **Hủy** dừng CPU/GPU ngay lập tức, tự lưu nháp trên trình duyệt, sao chép kèm chú giải và tải `.txt`.
 - **Chọn mô hình trực tiếp trên giao diện:** Chuyển đổi nhanh giữa **Gemini** (mặc định), **Gemma 4 E2B**, **Gemma 4 E4B** và **Hunyuan MT 1.5 1.8B** (Ollama local); toàn bộ API key và URL nội bộ chỉ nằm ở backend `.env`. **Gemma 4 E2B**, **Gemma 4 E4B** và **Gemini** cũng có thể dùng làm **Pass 2** nhuận sắc & chỉnh xưng hô cho `HY-MT1.5`.
 - **Khóa thao tác trong tab khi đang dịch:** Khi đang dịch ở tab nào, toàn bộ ô cấu hình, nhập liệu, danh sách lịch sử, đặt lại và tải file của tab đó tự động khóa (chỉ giữ lại nút **Tạm dừng** hoặc **Hủy**), nhưng vẫn cho phép chuyển sang tab còn lại để xem hoặc tải bản dịch khác.
-- **Bảo mật file tải lên & API:** Kiểm tra dung lượng theo luồng (`MAX_UPLOAD_MB=100`), xác thực chữ ký magic-byte theo đúng định dạng file, chặn Zip-slip / Zip-bomb / PalmDOC bomb, ép tắt Macro khi đọc `.doc` qua Word COM, chặn SSRF (chỉ nhận `model_preset` ở backend), làm sạch ký tự điều khiển / thẻ XML giả trong prompt, và gắn HTTP Security Headers.
+- **Bảo mật file tải lên & API:** Kiểm tra dung lượng theo luồng (`MAX_UPLOAD_MB=100`), xác thực chữ ký magic-byte theo đúng định dạng file, chặn Zip-slip / Zip-bomb / PalmDOC bomb / XML DTD-ENTITY, ép tắt Macro khi đọc `.doc` qua Word COM, chặn SSRF (chỉ nhận `model_preset` ở backend và ẩn `base_url`), tự che API key/token/đường dẫn hệ thống trong thông báo lỗi, mặc định chỉ cho phép truy cập nội bộ `127.0.0.1` (hoặc yêu cầu `APP_ACCESS_TOKEN` khi mở mạng LAN), làm sạch ký tự điều khiển / thẻ XML giả trong prompt, và gắn HTTP Security Headers.
 - **Nhận diện ngôn ngữ tự động + chọn thủ công:** Phân biệt Convert Hán Việt, Tiếng Trung gốc và Tiếng Anh, đồng thời cảnh báo nếu chọn mô hình không hỗ trợ Convert (như Hunyuan MT 1.5).
 - **Khóa tên nhân vật & dịch tiêu đề truyện:** Ô **Tên nhân vật & Ghi chú bắt buộc** giúp cố định tên riêng/xưng hô (đặc biệt hỗ trợ cú pháp `Tên gốc = Tên Việt` cho Hunyuan MT 1.5) và tự động dịch tên truyện, tên tác giả, tiêu đề chương.
 - **Hiển thị thời gian dịch & phục hồi phiên bền vững:** Đếm thời gian dịch trực tiếp khi đang chạy ở cả 2 tab; nhận diện file trùng mã SHA-256 trong `data/jobs.db` để dịch tiếp đúng chỗ còn thiếu.
@@ -68,6 +68,8 @@ Copy `.env.example` to `.env` and fill in the settings you need (all API keys an
 | `OLLAMA_SEED` | `42` | Fixed RNG seed for reproducible output (set `-1` to disable fixed seed) |
 | `TEXT_TRANSLATION_MAX_WORDS` | `5000` | Word/CJK-character limit in the **Dịch Văn Bản** tab |
 | `MAX_UPLOAD_MB` | `100` | Maximum allowed file upload size in MB (`1`–`500`) on `/api/inspect` |
+| `APP_ACCESS_TOKEN` | *(empty)* | Optional secret token required (`Authorization: Bearer <token>` or `X-API-Token`) for non-loopback remote requests |
+| `ALLOW_REMOTE_HOSTS` | `false` | Set `true` only on a trusted private LAN if exposing `--host 0.0.0.0` without `APP_ACCESS_TOKEN` |
 | `PORT` | `8000` | Web server port |
 
 ---
@@ -127,7 +129,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 Once running, open your browser at: **http://127.0.0.1:8000** (or **http://localhost:8000**).
 
-> **Tip:** If you edit Python files such as `app/config.py` or `app/prompt_profiles.py`, restart `uvicorn` (or pass `--reload` during development) so the server reloads your changes. Edits to `.env` take effect automatically on new translation requests.
+> **Tip:** If you edit Python files such as `app/config.py` or `app/prompt_profiles/`, restart `uvicorn` (or pass `--reload` during development) so the server reloads your changes. Edits to `.env` take effect automatically on new translation requests.
 
 #### Run Automated Tests / Chạy kiểm thử
 
@@ -230,11 +232,11 @@ To add a brand-new item to the **Mô hình dịch** dropdown alongside the exist
 
 3. Restart `uvicorn` and refresh the browser (the frontend reads `/api/defaults` automatically, so no HTML/JS edits are needed).
 
-**Choosing the right `prompt_profile` (defined in [`app/prompt_profiles.py`](app/prompt_profiles.py)):**
+**Choosing the right `prompt_profile` (defined in [`app/prompt_profiles/`](app/prompt_profiles/__init__.py)):**
 - `"compact_local_llm"`: Recommended for most local instruction-tuned LLMs (`gemma3`, `qwen3`, `llama3`, `mistral`). Uses a short, low-token system prompt, outputs plain text without XML/JSON overhead, supports `vi_convert` / `zh` / `en` + genre, and filters `Key = Value` notes per chunk.
 - `"hunyuan_mt"`: Specific to Tencent `HY-MT1.5` models (no system prompt, native Terminology Intervention `参考下面的翻译：\n{src} 翻译成 {dst}`).
 - `"literary_llm"`: Rich literary profile with optional `<TITLE>`, `<FOOTNOTES>`, and `<GLOSSARY_JSON>` extraction (best for frontier APIs like Gemini or large 14B+ LLMs on GPU).
-- Need a custom prompt format for a new model family? Subclass `PromptProfile` in `app/prompt_profiles.py` and register it with `register_prompt_profile(MyCustomProfile())`.
+- Need a custom prompt format for a new model family? Subclass `PromptProfile` in `app/prompt_profiles/` and register it with `register_prompt_profile(MyCustomProfile())`.
 
 #### Method 3: How to Remove Unused Models from the App
 
@@ -314,3 +316,20 @@ All local Ollama models share a balanced, deterministic baseline out of the box 
 
 #### 3. Per-Preset Custom Sampling (Optional, in `app/config.py`)
 If one specific preset in `get_model_presets()` needs different sampling options from your global `.env` settings, pass explicit keys in `"sampling_options"` for that preset (for example `{"temperature": 0.0, "repeat_penalty": 1.12}`) instead of `dict(ollama_sampling)`.
+
+---
+
+### D. Security Configuration & Common Errors / Cấu hình bảo mật & xử lý lỗi thường gặp
+
+By default the app binds safely to local loopback (`http://127.0.0.1:8000`) and protects `.env` keys, internal URLs, uploaded files, and local SQLite state. Below are all configuration scenarios and the exact HTTP errors you will see if something is missing or misconfigured:
+
+| Scenario / Situation | What Happens (HTTP Status & Message) | How to Fix / Configure |
+| :--- | :--- | :--- |
+| **Normal local use (`--host 127.0.0.1`)** | Requests from `127.0.0.1` / `localhost` / `::1` succeed with **HTTP `200`** (no token required). | Leave `APP_ACCESS_TOKEN=` empty and `ALLOW_REMOTE_HOSTS=false` (default). |
+| **Started with `--host 0.0.0.0` and opened from another device without `.env` config** | Remote IPs are blocked with **HTTP `403`**: *"Từ chối truy cập từ xa. Ứng dụng mặc định chỉ cho phép kết nối nội bộ (127.0.0.1)..."* | Either bind to `127.0.0.1`, set `APP_ACCESS_TOKEN` (recommended), or set `ALLOW_REMOTE_HOSTS=true` only on a trusted private LAN. |
+| **`APP_ACCESS_TOKEN` is set in `.env`, and a remote client calls the server without the header** | Non-loopback requests return **HTTP `401`**: *"Truy cập từ xa yêu cầu mã xác thực hợp lệ..."* | Pass `Authorization: Bearer <APP_ACCESS_TOKEN>` or `X-API-Token: <APP_ACCESS_TOKEN>` from your API client or reverse proxy (Nginx/Caddy). *(Note: A plain browser connecting directly over LAN cannot inject custom headers on `<script>`/`fetch` calls, so either place Nginx/Caddy in front to inject `X-API-Token` after Basic Auth, or use `ALLOW_REMOTE_HOSTS=true` on a trusted private LAN.)* |
+| **Selecting Gemini (or Pass 2 Gemini polish) without `GEMINI_API_KEY` in `.env`** | Returns **HTTP `400`**: *"Chưa cấu hình API Key ở máy chủ (.env)..."* | Add `GEMINI_API_KEY=...` (or `OPENAI_API_KEY=...` for non-Ollama compatible endpoints) to `.env`, or switch to a local Ollama preset (`Gemma 4 E2B`/`E4B`, `HY-MT1.5`). |
+| **Ollama server is stopped or model not pulled** | Returns **HTTP `502`** (Text tab) or failed job status: *"Không kết nối được tới Ollama..."* / *"Chưa tìm thấy mô hình ... Hãy chạy lệnh: ollama pull ..."* | Run `ollama serve` (or open the Ollama tray app) and pull the missing model. *(Any API keys, tokens, URL credentials, or OS usernames in upstream exceptions are redacted automatically.)* |
+| **Unsupported / disguised / oversized / malicious upload** | Returns **HTTP `413`** (over `MAX_UPLOAD_MB`) or **HTTP `400`** (magic-byte mismatch, executable header, Zip-slip, Zip-bomb, PalmDOC decompression bomb, or XML `DOCTYPE`/`ENTITY` rejection). | Upload a valid non-corrupted `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, or `.txt` file under `MAX_UPLOAD_MB` (default `100` MB). |
+
+> **Privacy reminder on shared machines:** Text tab drafts are kept only in `sessionStorage` (cleared automatically when closing the browser tab). Uploaded book text and translation progress are stored in local SQLite (`data/jobs.db`): **Phiên dịch gần đây** (`×` or **Xóa tất cả**) is for viewing/navigation only and just hides list entries without affecting translated chapters (`hidden_in_history = 1`). When you reload the same file, exact translated chapters are shown; click **Xóa tiến độ** on the file summary card (or **Đặt lại tiến độ**) to permanently wipe the translated chapters from SQLite and reclaim space (`VACUUM`).

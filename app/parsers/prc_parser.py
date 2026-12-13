@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import shutil
 import struct
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from bs4 import BeautifulSoup
 import mobi
@@ -10,6 +9,7 @@ import mobi
 from app.models import ParsedDocument, RawChapter
 from app.parsers.txt_parser import decode_bytes
 from app.parsers.utils import html_to_text, is_likely_toc_only, normalize_text
+from app.security import parse_xml_safely
 
 
 MAX_PALMDOC_RECORD_DECOMPRESSED = 5 * 1024 * 1024
@@ -126,11 +126,10 @@ def _extract_ncx_chapters(ncx_path: Path, html_text: str) -> list[RawChapter]:
     try:
         if ncx_path.stat().st_size > MAX_NCX_FILE_BYTES:
             return []
-        tree = ET.parse(str(ncx_path))
+        root = parse_xml_safely(ncx_path.read_bytes(), max_bytes=MAX_NCX_FILE_BYTES)
     except Exception:
         return []
 
-    root = tree.getroot()
     nav_entries: list[tuple[str, str]] = []
     for nav_point in root.iter():
         if nav_point.tag.endswith("navPoint"):

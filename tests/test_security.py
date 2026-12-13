@@ -18,7 +18,7 @@ from app.main import app
 from app.parsers.doc_parser import _convert_doc_with_word_com
 from app.parsers.prc_parser import _decompress_palmdoc
 from app.prompt_profiles import LiteraryLLMProfile
-from app.security import MAX_CUSTOM_NOTES_CHARS, sanitize_filename
+from app.security import MAX_CUSTOM_NOTES_CHARS, parse_xml_safely, redact_sensitive_error, sanitize_filename
 
 
 class SecurityAndValidationTests(unittest.TestCase):
@@ -198,6 +198,88 @@ class SecurityAndValidationTests(unittest.TestCase):
                 json={"model_preset": "default", "target_units": 0},
             )
             self.assertEqual(r_bad_units.status_code, 400)
+
+            # GET /api/jobs/{job_id} must not expose internal URLs, checksums, or raw *_json fields
+            r_job = client.get(f"/api/jobs/{jid}")
+            self.assertEqual(r_job.status_code, 200)
+            job_payload = r_job.json()["job"]
+            for hidden_key in ("base_url", "file_checksum", "glossary_json", "selected_units_json", "skipped_units_json"):
+                self.assertNotIn(hidden_key, job_payload)
+
+    def test_error_redaction_and_safe_xml_parsing(self):
+        # 1. redact_sensitive_error scrubs API keys, bearer tokens, URL params, userinfo, and local OS paths
+        raw_err = (
+            "POST https://user:secret@generativelanguage.googleapis.com/v1?key=AIzaSyDummyKey123456789012345 "
+            "Authorization: Bearer tok_super_secret_999 failed at C:\\Users\\AnhTho\\secret.txt "
+            "and /home/alice/.env with sk-abcdefghijklmnop123456"
+        )
+        redacted = redact_sensitive_error(raw_err)
+        for leaked in ("secret@", "AIzaSyDummyKey123456789012345", "tok_super_secret_999", "AnhTho", "alice", "sk-abcdefghijklmnop123456"):
+            self.assertNotIn(leaked, redacted)
+        self.assertIn("[REDACTED_KEY]", redacted)
+        self.assertIn("[REDACTED_TOKEN]", redacted)
+        self.assertIn("[REDACTED]", redacted)
+
+        # Endpoint 502 error response must also redact secrets
+        client = TestClient(app)
+        with (
+            patch("app.main.get_env_ai_config", return_value=("gemini", "gemini-2.5-flash", "")),
+            patch("app.main.get_env_api_key", return_value="fake-key"),
+            patch("app.routes.text.translate_text", side_effect=RuntimeError("Key invalid: AIzaSyLeakedSecretKey1234567890")),
+        ):
+            r_err = client.post("/api/translate-text", json={"text": "Xin chào thế giới."})
+            self.assertEqual(r_err.status_code, 502)
+            self.assertNotIn("AIzaSyLeakedSecretKey", r_err.json()["detail"])
+
+        # 2. parse_xml_safely rejects DOCTYPE / ENTITY expansion bombs while parsing valid NCX XML + comments
+        billion_laughs = (
+            b'<?xml version="1.0"?>'
+            b'<!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;">]>'
+            b"<ncx>&lol2;</ncx>"
+        )
+        with self.assertRaises(ValueError):
+            parse_xml_safely(billion_laughs)
+
+        valid_ncx = (
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b"<!-- safe comment -->"
+            b'<ncx><navMap><navPoint><navLabel><text>Ch 1</text></navLabel><content src="a.html#ch1"/></navPoint></navMap></ncx>'
+        )
+        root = parse_xml_safely(valid_ncx)
+        tags = [el.tag for el in root.iter()]
+        self.assertIn("navPoint", tags)
+
+    def test_remote_access_guard_and_token_auth(self):
+        remote_client = TestClient(app, client=("192.168.1.50", 12345))
+        local_client = TestClient(app, client=("127.0.0.1", 12345))
+
+        # Default: local succeeds, remote IP blocked with 403
+        with patch.dict(os.environ, {"APP_ACCESS_TOKEN": "", "ALLOW_REMOTE_HOSTS": "false"}):
+            self.assertEqual(local_client.get("/api/defaults").status_code, 200)
+            r_blocked = remote_client.get("/api/defaults")
+            self.assertEqual(r_blocked.status_code, 403)
+            self.assertEqual(r_blocked.headers.get("x-content-type-options"), "nosniff")
+
+        # When APP_ACCESS_TOKEN is set: remote IP requires Bearer/X-API-Token (401 without/wrong), localhost remains frictionless
+        with patch.dict(os.environ, {"APP_ACCESS_TOKEN": "my-lan-secret-123", "ALLOW_REMOTE_HOSTS": "false"}):
+            self.assertEqual(local_client.get("/api/defaults").status_code, 200)
+            self.assertEqual(remote_client.get("/api/defaults").status_code, 401)
+            self.assertEqual(
+                remote_client.get("/api/defaults", headers={"Authorization": "Bearer wrong"}).status_code,
+                401,
+            )
+            self.assertEqual(
+                remote_client.get("/api/defaults", headers={"Authorization": "Bearer my-lan-secret-123"}).status_code,
+                200,
+            )
+            self.assertEqual(
+                remote_client.get("/api/defaults", headers={"X-API-Token": "my-lan-secret-123"}).status_code,
+                200,
+            )
+
+        # Explicit ALLOW_REMOTE_HOSTS=true without token unlocks trusted LAN mode
+        with patch.dict(os.environ, {"APP_ACCESS_TOKEN": "", "ALLOW_REMOTE_HOSTS": "true"}):
+            self.assertEqual(remote_client.get("/api/defaults").status_code, 200)
 
     def test_prompt_xml_and_control_char_sanitization(self):
         lit = LiteraryLLMProfile()

@@ -142,6 +142,11 @@ select:focus {
   font-size: 0.9rem;
 }
 
+.summary-header-row {
+  align-items: flex-start;
+  gap: 12px;
+}
+
 .summary-title-row {
   display: flex;
   flex-wrap: wrap;

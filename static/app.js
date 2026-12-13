@@ -12,6 +12,7 @@
     fileNameMeta: document.getElementById("fileNameMeta"),
     fileStats: document.getElementById("fileStats"),
     splitInfo: document.getElementById("splitInfo"),
+    clearProgressBtn: document.getElementById("clearProgressBtn"),
     modelPresetSelect: document.getElementById("modelPresetSelect"),
     fileModelHint: document.getElementById("fileModelHint"),
     fileCompatWarning: document.getElementById("fileCompatWarning"),
@@ -159,6 +160,7 @@
     sourceLang = "vi_convert",
     splitMode,
     totalUnits,
+    completedUnits = 0,
     hasChapters = true,
     wordCount = 0,
     approxTokenCount = 0,
@@ -169,9 +171,14 @@
     const langLabel = SOURCE_LANG_LABELS[sourceLang] || sourceLang || "Truyện convert Hán Việt";
     els.fileStats.textContent = `Ngôn ngữ: ${langLabel} • Số từ: ${formatCount(wordCount)} từ • Ước tính: ~${formatCount(approxTokenCount)} token`;
     const unitLabel = hasChapters ? "chương" : "đoạn (chunk)";
+    const doneCount = Math.max(0, Number(completedUnits || 0));
+    const doneSuffix = doneCount > 0 ? ` • Đã dịch ${formatCount(doneCount)}/${formatCount(totalUnits)} ${unitLabel}` : "";
     els.splitInfo.textContent = isInspect
-      ? `${SPLIT_MODE_LABELS[splitMode] || splitMode} • Phát hiện ${totalUnits} ${unitLabel}`
-      : `${SPLIT_MODE_LABELS[splitMode] || splitMode} • ${totalUnits} mục`;
+      ? `${SPLIT_MODE_LABELS[splitMode] || splitMode} • Phát hiện ${formatCount(totalUnits)} ${unitLabel}${doneSuffix}`
+      : `${SPLIT_MODE_LABELS[splitMode] || splitMode} • ${formatCount(totalUnits)} ${unitLabel}${doneSuffix}`;
+    if (els.clearProgressBtn) {
+      els.clearProgressBtn.classList.toggle("hidden", doneCount <= 0);
+    }
     els.fileSummary.classList.remove("hidden");
   }
 
@@ -504,6 +511,7 @@
       els.footnotesCheckbox,
       els.fileCustomNotesInput,
       els.clearHistoryBtn,
+      els.clearProgressBtn,
     ];
     controls.forEach((el) => {
       if (el) el.disabled = isLocked;
@@ -694,7 +702,16 @@
     els.translateAllBtn.classList.toggle("hidden", !hasRemaining);
     const canReset = !running && (done > 0 || job.status === "paused" || job.status === "failed" || job.status === "completed");
     els.resetBtn.classList.toggle("hidden", !canReset);
+    if (els.clearProgressBtn) {
+      els.clearProgressBtn.classList.toggle("hidden", done <= 0);
+      els.clearProgressBtn.disabled = running;
+    }
     updateRangeSelectionPreview();
+    if (job.split_mode && job.total_units) {
+      const unitLabel = job.has_chapters ? "chương" : "đoạn (chunk)";
+      const doneSuffix = done > 0 ? ` • Đã dịch ${formatCount(done)}/${formatCount(job.total_units)} ${unitLabel}` : "";
+      els.splitInfo.textContent = `${SPLIT_MODE_LABELS[job.split_mode] || job.split_mode} • Phát hiện ${formatCount(job.total_units)} ${unitLabel}${doneSuffix}`;
+    }
 
     els.refreshPreviewBtn.disabled = running;
     if (running) {
@@ -920,6 +937,7 @@
               sourceLang: d.job.source_lang || "vi_convert",
               splitMode: d.job.split_mode,
               totalUnits: d.job.total_units,
+              completedUnits: d.audit ? d.audit.valid_completed_units : (d.job.completed_units || 0),
               hasChapters: d.job.has_chapters,
               wordCount: d.job.word_count,
               approxTokenCount: d.job.approx_token_count,
@@ -1254,7 +1272,8 @@
         chunksUsed: textTranslationState.chunksUsed || 0,
         elapsedSeconds: textTranslationState.elapsedSeconds,
       };
-      localStorage.setItem(TEXT_STATE_STORAGE_KEY, JSON.stringify(payload));
+      sessionStorage.setItem(TEXT_STATE_STORAGE_KEY, JSON.stringify(payload));
+      localStorage.removeItem(TEXT_STATE_STORAGE_KEY);
     } catch (_) {}
   }
 
@@ -1343,7 +1362,9 @@
 
   function restoreTextStateFromStorage() {
     try {
-      const raw = localStorage.getItem(TEXT_STATE_STORAGE_KEY);
+      // Remove any legacy plaintext draft previously stored in localStorage
+      localStorage.removeItem(TEXT_STATE_STORAGE_KEY);
+      const raw = sessionStorage.getItem(TEXT_STATE_STORAGE_KEY);
       if (!raw) return;
       const saved = JSON.parse(raw);
       if (!saved || typeof saved !== "object") return;
@@ -1515,6 +1536,7 @@
         sourceLang: data.source_lang || "vi_convert",
         splitMode: data.split_mode,
         totalUnits: data.total_units,
+        completedUnits: data.completed_units || 0,
         hasChapters: data.has_chapters,
         wordCount: data.word_count,
         approxTokenCount: data.approx_token_count,
@@ -1578,9 +1600,9 @@
     }
   });
 
-  els.resetBtn.addEventListener("click", async () => {
+  async function handleResetJobProgress() {
     if (!activeJobId) return;
-    if (!confirm("Bạn có chắc muốn xóa toàn bộ tiến độ đã dịch của truyện này để dịch lại từ đầu?")) {
+    if (!confirm("Bạn có chắc muốn xóa toàn bộ tiến độ đã dịch của truyện này trong CSDL để dịch lại từ đầu?")) {
       return;
     }
     const res = await fetch(`/api/jobs/${activeJobId}/reset`, { method: "POST" });
@@ -1603,7 +1625,12 @@
     updateRangeUI();
     syncFileModelCapabilities();
     loadHistory();
-  });
+  }
+
+  els.resetBtn.addEventListener("click", handleResetJobProgress);
+  if (els.clearProgressBtn) {
+    els.clearProgressBtn.addEventListener("click", handleResetJobProgress);
+  }
 
   els.refreshPreviewBtn.addEventListener("click", () => {
     if (activeJobId && !els.refreshPreviewBtn.disabled) {

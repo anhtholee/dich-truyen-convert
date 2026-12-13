@@ -487,6 +487,40 @@ class ApiAndJobLifecycleTests(unittest.TestCase):
             listed_restored = client.get("/api/jobs").json()["jobs"]
             self.assertEqual([j["id"] for j in listed_restored], [job1])
 
+            # Re-uploading CRLF-repacked copy (different raw SHA-256, same book content) ALSO resumes preserved job1!
+            novel_1_crlf = novel_1.decode("utf-8").replace("\n", "\r\n").encode("utf-8")
+            r1_content_resume = client.post(
+                "/api/inspect",
+                files={"file": ("novel_1_repacked.txt", io.BytesIO(novel_1_crlf), "text/plain")},
+            )
+            self.assertEqual(r1_content_resume.status_code, 200)
+            self.assertTrue(r1_content_resume.json()["resumed"])
+            self.assertEqual(r1_content_resume.json()["job_id"], job1)
+            self.assertEqual(r1_content_resume.json()["completed_units"], 1)
+
+            # UI separates history navigation (no delete from DB) from 'Xóa tiến độ' on loaded file summary
+            html_text = client.get("/").text
+            js_text = client.get("/static/app.js").text
+            self.assertIn("sessionStorage.setItem(TEXT_STATE_STORAGE_KEY", js_text)
+            self.assertIn("clearProgressBtn", html_text)
+            self.assertIn("Xóa tiến độ", html_text)
+            self.assertNotIn("Xóa hẳn", js_text)
+
+            # Permanent purge API (DELETE /api/jobs/{job_id}) still deletes DB rows + chapters
+            self.assertEqual(client.delete("/api/jobs/bad;id").status_code, 400)
+            self.assertEqual(client.delete("/api/jobs/doesnotexist").status_code, 404)
+            del_res = client.delete(f"/api/jobs/{job1}")
+            self.assertEqual(del_res.status_code, 200)
+            self.assertIsNone(temp_storage.get_job(job1))
+            self.assertEqual(temp_storage.get_chapters(job1), [])
+            r1_fresh = client.post(
+                "/api/inspect",
+                files={"file": ("novel_1.txt", io.BytesIO(novel_1), "text/plain")},
+            )
+            self.assertEqual(r1_fresh.status_code, 200)
+            self.assertFalse(r1_fresh.json()["resumed"])
+            self.assertNotEqual(r1_fresh.json()["job_id"], job1)
+
     def test_custom_chapter_selection_and_skip_already_translated(self):
         # 1. Unit tests for parse_chapter_selection and format_unit_ranges
         self.assertEqual(parse_chapter_selection("1-3", 10), [1, 2, 3])
