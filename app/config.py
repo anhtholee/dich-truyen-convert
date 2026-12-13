@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any, Optional
 from dotenv import dotenv_values, load_dotenv
@@ -38,6 +39,8 @@ MAX_GLOSSARY_ENTRIES = 60
 MAX_RETRIES = 5
 TEXT_TRANSLATION_MAX_WORDS = int(os.getenv("TEXT_TRANSLATION_MAX_WORDS", "5000") or "5000")
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "100") or "100")
+APP_ACCESS_TOKEN = os.getenv("APP_ACCESS_TOKEN", "")
+ALLOW_REMOTE_HOSTS = os.getenv("ALLOW_REMOTE_HOSTS", "false")
 
 OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "180") or "180")
 OLLAMA_STALL_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_STALL_TIMEOUT_SECONDS", "60") or "60")
@@ -189,10 +192,35 @@ def get_max_chunk_chars(source_lang: str, model_spec: Optional[dict[str, Any]] =
     return MAX_CHUNK_CHARS_ZH if source_lang == "zh" else MAX_CHUNK_CHARS
 
 
+_ENV_CACHE_LOCK = threading.Lock()
+_ENV_CACHE_KEY: Optional[tuple[str, int]] = None
+_ENV_CACHE_VALUES: dict[str, Optional[str]] = {}
+
+
+def _load_env_file_cached(env_file: Path) -> dict[str, Optional[str]]:
+    global _ENV_CACHE_KEY, _ENV_CACHE_VALUES
+    if not env_file.exists():
+        with _ENV_CACHE_LOCK:
+            _ENV_CACHE_KEY = None
+            _ENV_CACHE_VALUES = {}
+        return {}
+    stat = env_file.stat()
+    cache_key = (str(env_file), stat.st_mtime_ns)
+    with _ENV_CACHE_LOCK:
+        if _ENV_CACHE_KEY == cache_key:
+            return _ENV_CACHE_VALUES
+    parsed = dict(dotenv_values(env_file))
+    with _ENV_CACHE_LOCK:
+        _ENV_CACHE_KEY = cache_key
+        _ENV_CACHE_VALUES = parsed
+    return parsed
+
+
 def _read_env_var(name: str, default: str = "") -> str:
     env_file = BASE_DIR / ".env"
-    if env_file.exists():
-        val = (dotenv_values(env_file).get(name) or "").strip()
+    cached = _load_env_file_cached(env_file)
+    if cached:
+        val = (cached.get(name) or "").strip()
         if val:
             return val
     return (os.getenv(name, "") or default or "").strip()
@@ -238,6 +266,17 @@ def get_max_upload_bytes() -> int:
     """Resolve max uploaded file size limit in bytes from MAX_UPLOAD_MB (1-500 MB)."""
     mb = _clamp_int(_read_env_var("MAX_UPLOAD_MB", str(MAX_UPLOAD_MB)), MAX_UPLOAD_MB, 1, 500)
     return mb * 1024 * 1024
+
+
+def get_app_access_token() -> str:
+    """Resolve optional remote API/access token from .env or process env."""
+    return _read_env_var("APP_ACCESS_TOKEN", APP_ACCESS_TOKEN)
+
+
+def get_allow_remote_hosts() -> bool:
+    """Return True only when explicit non-loopback LAN/remote access is enabled."""
+    raw = _read_env_var("ALLOW_REMOTE_HOSTS", ALLOW_REMOTE_HOSTS).lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> list[dict[str, Any]]:

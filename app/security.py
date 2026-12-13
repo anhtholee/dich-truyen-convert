@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import io
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path, PurePosixPath
 from typing import Final
 
 from fastapi import HTTPException, UploadFile
+from lxml import etree as lxml_etree
 
 JOB_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-zA-Z0-9_-]{4,64}$")
 MAX_CUSTOM_NOTES_CHARS: Final[int] = 5000
@@ -22,6 +24,15 @@ _RESERVED_XML_TAG_RE: Final[re.Pattern[str]] = re.compile(
     r"<(/?(?:TITLE|TRANSLATION|FOOTNOTES|GLOSSARY_JSON|BOOK_TITLE|AUTHOR))\b([^>]*)>",
     re.IGNORECASE,
 )
+_XML_UNSAFE_DECL_RE: Final[re.Pattern[bytes]] = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_SECRET_API_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:AIza[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,})\b")
+_SECRET_BEARER_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_SECRET_QUERY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)([?&](?:key|api_key|token|access_token|secret)=)[^&\s'\"<>]+"
+)
+_SECRET_URL_USERINFO_RE: Final[re.Pattern[str]] = re.compile(r"(https?://)[^/@\s]+@")
+_WIN_USER_PATH_RE: Final[re.Pattern[str]] = re.compile(r"(?i)([A-Za-z]:\\Users\\)[^\\/\s'\";<>]+")
+_UNIX_USER_PATH_RE: Final[re.Pattern[str]] = re.compile(r"(/(?:Users|home)/)[^/\s'\";<>]+")
 
 _EXEC_MAGIC_PREFIXES: Final[tuple[bytes, ...]] = (
     b"MZ",
@@ -183,3 +194,35 @@ def sanitize_text_for_llm(text: str, *, escape_xml_delimiters: bool = True) -> s
     if escape_xml_delimiters and cleaned:
         cleaned = _RESERVED_XML_TAG_RE.sub(lambda m: f"＜{m.group(1)}{m.group(2)}＞", cleaned)
     return cleaned
+
+
+def redact_sensitive_error(message: str) -> str:
+    """Scrub API keys, bearer tokens, credentialed URLs, and OS usernames from user-facing errors."""
+    text = str(message or "")
+    if not text:
+        return ""
+    text = _SECRET_API_KEY_RE.sub("[REDACTED_KEY]", text)
+    text = _SECRET_BEARER_RE.sub(r"\1[REDACTED_TOKEN]", text)
+    text = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", text)
+    text = _SECRET_URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    text = _WIN_USER_PATH_RE.sub(r"\1[user]", text)
+    text = _UNIX_USER_PATH_RE.sub(r"\1[user]", text)
+    return text
+
+
+def parse_xml_safely(xml_bytes: bytes, *, max_bytes: int = 10 * 1024 * 1024) -> ET.Element:
+    """Parse untrusted XML bytes while blocking DTDs, external entities, and entity-expansion bombs."""
+    if len(xml_bytes) > max_bytes:
+        raise ValueError(f"XML payload exceeds limit ({len(xml_bytes)} > {max_bytes} bytes).")
+    if _XML_UNSAFE_DECL_RE.search(xml_bytes):
+        raise ValueError("Rejected XML containing DOCTYPE or ENTITY declaration.")
+    parser = lxml_etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        dtd_validation=False,
+        huge_tree=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
+    return lxml_etree.fromstring(xml_bytes, parser=parser)

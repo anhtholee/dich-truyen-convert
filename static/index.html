@@ -38,12 +38,18 @@
         </div>
 
         <div id="fileSummary" class="file-summary hidden">
-          <div class="summary-title-row">
-            <strong id="bookTitle"></strong>
-            <span id="fileNameMeta" class="muted file-name-meta"></span>
+          <div class="row-between summary-header-row">
+            <div>
+              <div class="summary-title-row">
+                <strong id="bookTitle"></strong>
+                <span id="fileNameMeta" class="muted file-name-meta"></span>
+              </div>
+              <div id="fileStats" class="file-stats"></div>
+              <div id="splitInfo" class="muted"></div>
+            </div>
+            <button id="clearProgressBtn" type="button" class="btn btn-small btn-outline btn-danger-outline hidden"
+              title="Xóa toàn bộ các chương đã dịch trong CSDL để dịch lại từ 0">Xóa tiến độ</button>
           </div>
-          <div id="fileStats" class="file-stats"></div>
-          <div id="splitInfo" class="muted"></div>
         </div>
 
         <div class="grid-3">
@@ -289,7 +295,7 @@
     </div>
   </main>
 
-  <script src="/static/app.js?v=25"></script>
+  <script src="/static/app.js?v=28"></script>
 </body>
 
 </html>
