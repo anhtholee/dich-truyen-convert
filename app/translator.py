@@ -232,7 +232,8 @@ def validate_chunk_translation(
             )
         src_paras = [p for p in re.split(r"\n+", src_clean) if p.strip()]
         tr_paras = [p for p in re.split(r"\n+", tr_clean) if p.strip()]
-        if src_cjk >= 250 and len(src_paras) >= 5 and len(tr_paras) <= len(src_paras) - 2:
+        allowed_para_drop = max(1, int(len(src_paras) * 0.12))
+        if src_cjk >= 250 and len(src_paras) >= 5 and len(tr_paras) < len(src_paras) - allowed_para_drop:
             return (
                 f"Bản dịch quá ngắn hoặc bị cắt cụt so với bản gốc "
                 f"(gốc: {len(src_paras)} đoạn, dịch: {len(tr_paras)} đoạn)"
@@ -1154,8 +1155,9 @@ def polish_vietnamese_translation(
         if len(clean_draft) >= 120 and len(cleaned) < max(60, int(len(clean_draft) * 0.78)):
             raise RuntimeError("Bản nhuận sắc Pass 2 bị cắt cụt so với bản nháp.")
         cleaned_paras = [p for p in re.split(r"\n+", cleaned) if p.strip()]
+        allowed_polish_drop = max(1, int(len(draft_paras) * 0.12))
         if len(draft_paras) >= 4 and (
-            len(cleaned_paras) <= len(draft_paras) - 2
+            len(cleaned_paras) < len(draft_paras) - allowed_polish_drop
             or (len(cleaned_paras) < len(draft_paras) and len(cleaned) < int(len(clean_draft) * 0.88))
         ):
             raise RuntimeError(
