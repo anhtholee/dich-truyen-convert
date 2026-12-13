@@ -364,6 +364,23 @@ class HunyuanAndPolishTests(unittest.TestCase):
         self.assertIn("12 đoạn", err)
         self.assertIn("10 đoạn", err)
 
+        # Long merged multi-subchunk chapter (78 -> 75 paras, ~96% preserved) must NOT false-fail,
+        # while genuine truncation (78 -> 65 paras) is still caught
+        zh_78_paras = "\n\n".join(
+            [f"第{i}段：蘭藍看着監控器上的紅點，舒旭堯带着隊員繼續向信號塔方向追擊罪犯柴劍。" for i in range(1, 79)]
+        )
+        tr_75_paras = "\n\n".join(
+            [f"Đoạn {i}: Lan Lam nhìn điểm đỏ trên máy giám sát, Thư Húc Nghiêu dẫn đội tiếp tục truy đuổi Sài Kiếm." for i in range(1, 76)]
+        )
+        tr_65_paras = "\n\n".join(
+            [f"Đoạn {i}: Lan Lam nhìn điểm đỏ trên máy giám sát, Thư Húc Nghiêu dẫn đội tiếp tục truy đuổi Sài Kiếm." for i in range(1, 66)]
+        )
+        self.assertIsNone(validate_chunk_translation(zh_78_paras, tr_75_paras, source_lang="zh"))
+        err_78 = validate_chunk_translation(zh_78_paras, tr_65_paras, source_lang="zh")
+        self.assertIsNotNone(err_78)
+        self.assertIn("78 đoạn", err_78)
+        self.assertIn("65 đoạn", err_78)
+
         # 2. Local Ollama Pass 2 proactively batches long multi-paragraph drafts (> 850 chars, >= 4 paras)
         # with aligned Chinese source paragraphs and preserves all paragraphs
         src_8_paras = "\n\n".join([f"第{i}句：柴劍和舒旭堯繼續在雨夜的巷弄裡追逐。" for i in range(1, 9)])
