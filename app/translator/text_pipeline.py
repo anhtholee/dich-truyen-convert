@@ -7,6 +7,7 @@ from app.prompt_profiles import get_prompt_profile
 from app.splitter import split_long_chapter_for_llm
 from app.translator.glossary import merge_glossary
 from app.translator.language import detect_source_language
+from app.translator.metrics import SpeedTracker, track_translation_speed
 
 
 def translate_text(
@@ -48,110 +49,126 @@ def translate_text(
     footnote_parts: list[str] = []
     previous_tail = ""
     total_chunks = len(chunks)
+    tracker = SpeedTracker()
 
-    if on_event:
-        on_event({
-            "type": "start",
-            "detected_source_lang": effective_lang,
-            "total_chunks": total_chunks,
-        })
-
-    for idx, sub in enumerate(chunks, start=1):
-        if stop_event and stop_event.is_set():
-            raise InterruptedError("Đã hủy yêu cầu dịch.")
+    with track_translation_speed(tracker):
         if on_event:
             on_event({
-                "type": "chunk_start",
-                "chunk_index": idx,
+                "type": "start",
+                "detected_source_lang": effective_lang,
                 "total_chunks": total_chunks,
             })
 
-        def _on_attempt_start(attempt: int) -> None:
-            if attempt > 0 and on_event:
-                on_event({
-                    "type": "chunk_reset",
-                    "chunk_index": idx,
-                    "total_chunks": total_chunks,
-                    "attempt": attempt,
-                })
-
-        def _on_token(tok: str) -> None:
+        for idx, sub in enumerate(chunks, start=1):
+            if stop_event and stop_event.is_set():
+                raise InterruptedError("Đã hủy yêu cầu dịch.")
             if on_event:
                 on_event({
-                    "type": "delta",
-                    "chunk_index": idx,
-                    "text": tok,
-                })
-
-        chunk_title = "Văn bản" if total_chunks == 1 else f"Văn bản (đoạn {idx}/{total_chunks})"
-        need_glossary_for_chunk = profile.supports_glossary and total_chunks > 1 and idx < total_chunks
-        res = _pkg.translate_chunk_with_retry(
-            provider=provider,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            genre=genre,
-            include_footnotes=eff_footnotes,
-            title=chunk_title,
-            source_chunk=sub,
-            glossary=glossary,
-            source_lang=effective_lang,
-            custom_notes=custom_notes,
-            previous_tail=previous_tail,
-            prompt_profile=prompt_profile,
-            sampling_options=sampling_options,
-            stop_event=stop_event,
-            on_token=_on_token if on_event else None,
-            on_attempt_start=_on_attempt_start if on_event else None,
-            include_title=False,
-            include_glossary=need_glossary_for_chunk,
-        )
-        if profile.supports_glossary:
-            glossary = merge_glossary(glossary, res.glossary_updates)
-
-        final_chunk_text = res.translated_text
-        if polish_spec and prompt_profile == "hunyuan_mt":
-            if on_event:
-                on_event({
-                    "type": "polish_start",
+                    "type": "chunk_start",
                     "chunk_index": idx,
                     "total_chunks": total_chunks,
-                    "polisher_label": polish_spec.get("label", ""),
                 })
-            final_chunk_text = _pkg.polish_vietnamese_translation(
-                draft_text=res.translated_text,
-                provider=polish_spec["provider"],
-                model=polish_spec["model"],
-                base_url=polish_spec["base_url"],
-                api_key=polish_api_key,
-                source_text=sub,
-                source_lang=effective_lang,
+
+            def _on_attempt_start(attempt: int) -> None:
+                if attempt > 0 and on_event:
+                    on_event({
+                        "type": "chunk_reset",
+                        "chunk_index": idx,
+                        "total_chunks": total_chunks,
+                        "attempt": attempt,
+                    })
+
+            def _on_token(tok: str) -> None:
+                if on_event:
+                    ev: dict[str, Any] = {
+                        "type": "delta",
+                        "chunk_index": idx,
+                        "text": tok,
+                    }
+                    tps = tracker.current_tokens_per_sec()
+                    if tps is not None:
+                        ev["tokens_per_sec"] = tps
+                    on_event(ev)
+
+            chunk_title = "Văn bản" if total_chunks == 1 else f"Văn bản (đoạn {idx}/{total_chunks})"
+            need_glossary_for_chunk = profile.supports_glossary and total_chunks > 1 and idx < total_chunks
+            res = _pkg.translate_chunk_with_retry(
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                api_key=api_key,
                 genre=genre,
+                include_footnotes=eff_footnotes,
+                title=chunk_title,
+                source_chunk=sub,
+                glossary=glossary,
+                source_lang=effective_lang,
                 custom_notes=custom_notes,
                 previous_tail=previous_tail,
-                sampling_options=polish_spec.get("sampling_options"),
+                prompt_profile=prompt_profile,
+                sampling_options=sampling_options,
                 stop_event=stop_event,
                 on_token=_on_token if on_event else None,
+                on_attempt_start=_on_attempt_start if on_event else None,
+                include_title=False,
+                include_glossary=need_glossary_for_chunk,
             )
+            if profile.supports_glossary:
+                glossary = merge_glossary(glossary, res.glossary_updates)
 
-        translated_parts.append(final_chunk_text)
-        if eff_footnotes and res.footnotes_text.strip():
-            footnote_parts.append(res.footnotes_text.strip())
-        previous_tail = final_chunk_text[-300:]
+            final_chunk_text = res.translated_text
+            if polish_spec and prompt_profile == "hunyuan_mt":
+                if on_event:
+                    polish_ev: dict[str, Any] = {
+                        "type": "polish_start",
+                        "chunk_index": idx,
+                        "total_chunks": total_chunks,
+                        "polisher_label": polish_spec.get("label", ""),
+                    }
+                    tps = tracker.current_tokens_per_sec()
+                    if tps is not None:
+                        polish_ev["tokens_per_sec"] = tps
+                    on_event(polish_ev)
+                final_chunk_text = _pkg.polish_vietnamese_translation(
+                    draft_text=res.translated_text,
+                    provider=polish_spec["provider"],
+                    model=polish_spec["model"],
+                    base_url=polish_spec["base_url"],
+                    api_key=polish_api_key,
+                    source_text=sub,
+                    source_lang=effective_lang,
+                    genre=genre,
+                    custom_notes=custom_notes,
+                    previous_tail=previous_tail,
+                    sampling_options=polish_spec.get("sampling_options"),
+                    stop_event=stop_event,
+                    on_token=_on_token if on_event else None,
+                )
 
-        if on_event:
-            on_event({
-                "type": "chunk_done",
-                "chunk_index": idx,
-                "total_chunks": total_chunks,
-                "chunk_text": final_chunk_text,
-                "translated_text": "\n\n".join(translated_parts),
-                "footnotes_text": "\n".join(footnote_parts),
-            })
+            translated_parts.append(final_chunk_text)
+            if eff_footnotes and res.footnotes_text.strip():
+                footnote_parts.append(res.footnotes_text.strip())
+            previous_tail = final_chunk_text[-300:]
+
+            if on_event:
+                done_ev: dict[str, Any] = {
+                    "type": "chunk_done",
+                    "chunk_index": idx,
+                    "total_chunks": total_chunks,
+                    "chunk_text": final_chunk_text,
+                    "translated_text": "\n\n".join(translated_parts),
+                    "footnotes_text": "\n".join(footnote_parts),
+                }
+                tps = tracker.current_tokens_per_sec()
+                if tps is not None:
+                    done_ev["tokens_per_sec"] = tps
+                on_event(done_ev)
 
     return {
         "translated_text": "\n\n".join(translated_parts),
         "footnotes_text": "\n".join(footnote_parts),
         "detected_source_lang": effective_lang,
         "chunks_used": total_chunks,
+        "tokens_per_sec": tracker.final_tokens_per_sec(),
+        "output_tokens": tracker.completed_tokens,
     }

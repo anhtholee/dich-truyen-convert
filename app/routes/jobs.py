@@ -381,10 +381,14 @@ def get_job_status(job_id: str):
     job = main_mod.storage.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ.")
+    is_running = main_mod.worker_manager.is_running(job_id)
+    live_speed = main_mod.worker_manager.get_live_speed(job_id) if is_running else None
+    tokens_per_sec = live_speed if live_speed is not None else job.get("last_tokens_per_sec")
     return {
         "job": sanitize_public_job(job),
         "chapters": main_mod.storage.get_chapter_summaries(job_id),
-        "is_running": main_mod.worker_manager.is_running(job_id),
+        "is_running": is_running,
+        "tokens_per_sec": tokens_per_sec,
         "audit": main_mod.storage.audit_chapters(job_id),
     }
 

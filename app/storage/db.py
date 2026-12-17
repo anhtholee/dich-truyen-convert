@@ -66,6 +66,7 @@ class JobStorage(JobAuditMixin):
                     hidden_in_history INTEGER NOT NULL DEFAULT 0,
                     word_count INTEGER NOT NULL DEFAULT -1,
                     approx_token_count INTEGER NOT NULL DEFAULT -1,
+                    last_tokens_per_sec REAL NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     started_at TEXT NOT NULL DEFAULT '',
@@ -97,6 +98,7 @@ class JobStorage(JobAuditMixin):
                 ("jobs", "hidden_in_history", "INTEGER NOT NULL DEFAULT 0"),
                 ("jobs", "word_count", "INTEGER NOT NULL DEFAULT -1"),
                 ("jobs", "approx_token_count", "INTEGER NOT NULL DEFAULT -1"),
+                ("jobs", "last_tokens_per_sec", "REAL NOT NULL DEFAULT 0"),
                 ("jobs", "source_lang", "TEXT NOT NULL DEFAULT 'vi_convert'"),
                 ("jobs", "custom_notes", "TEXT NOT NULL DEFAULT ''"),
                 ("jobs", "original_title", "TEXT NOT NULL DEFAULT ''"),
@@ -255,6 +257,12 @@ class JobStorage(JobAuditMixin):
         else:
             d["word_count"] = int(wc)
             d["approx_token_count"] = int(tc)
+        raw_tps = d.get("last_tokens_per_sec")
+        try:
+            tps_val = float(raw_tps) if raw_tps is not None else 0.0
+        except (TypeError, ValueError):
+            tps_val = 0.0
+        d["last_tokens_per_sec"] = round(tps_val, 1) if tps_val > 0 else None
         return d
 
     def find_job_by_checksum(self, checksum: str) -> Optional[dict[str, Any]]:
@@ -462,6 +470,7 @@ class JobStorage(JobAuditMixin):
         polish_mode: Optional[str] = None,
         file_checksum: Optional[str] = None,
         content_checksum: Optional[str] = None,
+        last_tokens_per_sec: Optional[float] = None,
         started_at: Optional[str] = None,
         finished_at: Optional[str] = None,
     ) -> None:
@@ -486,6 +495,7 @@ class JobStorage(JobAuditMixin):
             "polish_mode": polish_mode,
             "file_checksum": file_checksum,
             "content_checksum": content_checksum,
+            "last_tokens_per_sec": last_tokens_per_sec,
             "started_at": started_at,
             "finished_at": finished_at,
         }

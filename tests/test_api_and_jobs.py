@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from tests.helpers import temp_job_env, wait_for_job_done
+from tests.helpers import FakeOllamaClient, FakeOllamaStreamResponse, temp_job_env, wait_for_job_done
 
 from app.main import app
 from app.models import ParsedDocument, RawChapter, SplitResult
@@ -745,3 +745,91 @@ class ApiAndJobLifecycleTests(unittest.TestCase):
                         "Chương 2: Mục 2",
                     ],
                 )
+
+    def test_speed_reporting_text_and_file_jobs(self):
+        client = TestClient(app)
+
+        def _ollama_speed_handler(method, url, body, client_obj, **kwargs):
+            model_name = body.get("model", "")
+            user_msg = body["messages"][-1]["content"]
+            if "HY-MT" in model_name:
+                out = "Lâm Phong chậm rãi bước vào sơn môn. " * 6
+            elif "<TRANSLATION>" in user_msg or "Dịch chương" in user_msg:
+                out = "<TITLE>Chương 1</TITLE><TRANSLATION>" + ("Hắn chậm rãi bước vào sơn môn. " * 6) + "</TRANSLATION>"
+            else:
+                out = "Hắn quả thực là bậc cao nhân Trung Nguyên. " * 5
+            lines = [
+                json.dumps({"message": {"role": "assistant", "content": out[:20]}, "done": False}, ensure_ascii=False),
+                json.dumps({"message": {"role": "assistant", "content": out[20:]}, "done": False}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "message": {"role": "assistant", "content": ""},
+                        "done": True,
+                        "eval_count": 100,
+                        "eval_duration": 2_000_000_000,
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+            return FakeOllamaStreamResponse(lines)
+
+        with patch("app.translator.httpx.Client", lambda **kw: FakeOllamaClient(_ollama_speed_handler, **kw)):
+            # 1. Tab 2 non-stream JSON response exposes tokens_per_sec & output_tokens
+            r_txt = client.post(
+                "/api/translate-text",
+                json={
+                    "model_preset": "gemma4_e2b",
+                    "source_lang": "vi_convert",
+                    "text": "Hắn đích thực là một vị cao nhân từ Trung Nguyên tới.",
+                },
+            )
+            self.assertEqual(r_txt.status_code, 200)
+            self.assertEqual(r_txt.json()["tokens_per_sec"], 50.0)
+            self.assertEqual(r_txt.json()["output_tokens"], 100)
+
+            # 2. Tab 2 NDJSON stream exposes tokens_per_sec on done event
+            r_stream = client.post(
+                "/api/translate-text/stream",
+                json={
+                    "model_preset": "gemma4_e2b",
+                    "source_lang": "vi_convert",
+                    "text": "Hắn đích thực là một vị cao nhân từ Trung Nguyên tới.",
+                },
+            )
+            self.assertEqual(r_stream.status_code, 200)
+            events = [json.loads(line) for line in r_stream.text.splitlines() if line.strip()]
+            done_events = [e for e in events if e.get("type") == "done"]
+            self.assertEqual(len(done_events), 1)
+            self.assertEqual(done_events[0]["tokens_per_sec"], 50.0)
+            self.assertEqual(done_events[0]["output_tokens"], 100)
+
+            # 3. Tab 1 persists last_tokens_per_sec in SQLite & exposes tokens_per_sec via GET /api/jobs/{job_id}
+            with temp_job_env("speed_file.db"):
+                novel_txt = (
+                    "Chương 1: Mở đầu\n\n"
+                    + ("Hắn tại trên núi tu luyện thập phần chăm chỉ. " * 6)
+                ).encode("utf-8")
+                r_ins = client.post(
+                    "/api/inspect",
+                    files={"file": ("speed_sample.txt", io.BytesIO(novel_txt), "text/plain")},
+                )
+                self.assertEqual(r_ins.status_code, 200)
+                job_id = r_ins.json()["job_id"]
+
+                with patch("app.worker.translate_book_metadata", side_effect=lambda **kw: (kw["title"], kw.get("author", ""))):
+                    r_start = client.post(
+                        f"/api/jobs/{job_id}/start",
+                        json={"model_preset": "gemma4_e2b", "source_lang": "vi_convert", "target_units": 1},
+                    )
+                    self.assertEqual(r_start.status_code, 200)
+                    st = wait_for_job_done(client, job_id, max_polls=30, interval=0.05)
+
+                self.assertEqual(st["job"]["status"], "completed")
+                self.assertEqual(st["tokens_per_sec"], 50.0)
+                self.assertEqual(st["job"]["last_tokens_per_sec"], 50.0)
+
+                r_reset = client.post(f"/api/jobs/{job_id}/reset")
+                self.assertEqual(r_reset.status_code, 200)
+                st_after_reset = client.get(f"/api/jobs/{job_id}").json()
+                self.assertIsNone(st_after_reset["tokens_per_sec"])
+                self.assertIsNone(st_after_reset["job"]["last_tokens_per_sec"])

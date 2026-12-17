@@ -33,6 +33,11 @@ from app.translator.language import (
     _normalize_blank_lines,
     detect_source_language,
 )
+from app.translator.metrics import (
+    SpeedTracker,
+    get_active_speed_tracker,
+    track_translation_speed,
+)
 from app.translator.polish import (
     _align_source_slice,
     _split_polish_batches,
@@ -64,6 +69,7 @@ __all__ = [
     "SOURCE_LANG_LABELS",
     "LiteraryLLMProfile",
     "OllamaTimeoutError",
+    "SpeedTracker",
     "TranslationChunkResult",
     "_CJK_LANG_RE",
     "_align_source_slice",
@@ -91,12 +97,14 @@ __all__ = [
     "genai",
     "get_gemini_thinking_level",
     "get_max_chunk_chars",
+    "get_active_speed_tracker",
     "get_prompt_profile",
     "httpx",
     "merge_glossary",
     "polish_vietnamese_translation",
     "strip_think_tags",
     "time",
+    "track_translation_speed",
     "translate_book_metadata",
     "translate_chunk_with_retry",
     "translate_text",
