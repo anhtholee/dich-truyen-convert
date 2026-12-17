@@ -211,6 +211,7 @@ class JobAuditMixin:
                         completed_units = 0, current_unit = 0, selected_units_json = '', status = 'queued',
                         status_message = 'Đã đặt lại tiến độ. Sẵn sàng dịch lại từ đầu.',
                         error_message = '', glossary_json = '{}',
+                        last_tokens_per_sec = 0,
                         started_at = '', finished_at = '', updated_at = ?
                     WHERE id = ?
                     """,

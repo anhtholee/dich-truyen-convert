@@ -37,10 +37,14 @@ from app.prompt_profiles import (
 from app.splitter import split_long_chapter_for_llm, split_novel
 from app.translator import (
     OllamaTimeoutError,
+    SpeedTracker,
+    _call_gemini,
     _call_ollama_native,
+    _call_openai_compatible,
     _is_non_retryable_error,
     _reset_ollama_sticky_ctx,
     detect_source_language,
+    track_translation_speed,
     translate_chunk_with_retry,
     validate_chunk_translation,
 )
@@ -790,3 +794,95 @@ class OllamaAndPresetsTests(unittest.TestCase):
             self.assertEqual(meta_calls, [])
             done_ch = temp_storage.get_chapters("barech1", only_completed=True)
             self.assertEqual(done_ch[0]["title"], "Chương 1")
+
+    def test_speed_tracker_and_provider_metrics(self):
+        # 1. SpeedTracker warmup, blending, reset, and multi-pass accumulation
+        tracker = SpeedTracker()
+        self.assertIsNone(tracker.final_tokens_per_sec())
+        self.assertIsNone(tracker.current_tokens_per_sec())
+        tracker.record_stream_token()
+        self.assertIsNone(tracker.current_tokens_per_sec())
+        tracker.reset_stream()
+        self.assertIsNone(tracker.current_tokens_per_sec())
+
+        tracker.record_completion(100, 2.0)  # pass 1: 50.0 tok/s
+        tracker.record_completion(50, 1.0)   # pass 2: weighted (150 / 3.0) = 50.0 tok/s
+        self.assertEqual(tracker.completed_tokens, 150)
+        self.assertEqual(tracker.final_tokens_per_sec(), 50.0)
+        self.assertEqual(tracker.current_tokens_per_sec(), 50.0)
+
+        # 2. _call_ollama_native reads exact eval_count & eval_duration (ns)
+        ollama_lines = [
+            json.dumps({"message": {"role": "assistant", "content": "A"}, "done": False}),
+            json.dumps({"message": {"role": "assistant", "content": "B"}, "done": False}),
+            json.dumps(
+                {
+                    "message": {"role": "assistant", "content": ""},
+                    "done": True,
+                    "eval_count": 120,
+                    "eval_duration": 2_000_000_000,
+                }
+            ),
+        ]
+        t_ollama = SpeedTracker()
+        with (
+            patch("app.translator.httpx.Client", lambda **kw: FakeOllamaClient(lambda *a, **k: FakeOllamaStreamResponse(ollama_lines), **kw)),
+            track_translation_speed(t_ollama),
+        ):
+            out = _call_ollama_native(
+                base_url="http://localhost:11434/v1",
+                model="gemma4:e2b",
+                system_prompt=None,
+                user_prompt="Dịch",
+            )
+        self.assertEqual(out, "AB")
+        self.assertEqual(t_ollama.completed_tokens, 120)
+        self.assertEqual(t_ollama.final_tokens_per_sec(), 60.0)
+
+        # 3. _call_gemini uses usage_metadata.candidates_token_count when available, else fallback estimate
+        class _FakeGenAIClient:
+            def __init__(self, resp):
+                self._resp = resp
+                self.models = SimpleNamespace(generate_content=lambda **kw: self._resp)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        t_gemini = SpeedTracker()
+        gemini_resp = SimpleNamespace(
+            text="Bản dịch Gemini chuẩn.",
+            usage_metadata=SimpleNamespace(candidates_token_count=45),
+        )
+        with (
+            patch("app.translator.genai.Client", lambda **kw: _FakeGenAIClient(gemini_resp)),
+            track_translation_speed(t_gemini),
+        ):
+            g_text = _call_gemini(api_key="fake", model="gemini-2.5-flash", system_prompt="sys", user_prompt="usr")
+        self.assertEqual(g_text, "Bản dịch Gemini chuẩn.")
+        self.assertEqual(t_gemini.completed_tokens, 45)
+        self.assertGreater(t_gemini.final_tokens_per_sec(), 0.0)
+
+        # 4. _call_openai_compatible uses usage.completion_tokens when available, else fallback estimate
+        t_oai = SpeedTracker()
+        oai_resp_usage = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Bản dịch OpenAI chuẩn."))],
+            usage=SimpleNamespace(completion_tokens=77),
+        )
+        fake_oai = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: oai_resp_usage)))
+        with (
+            patch("app.translator.providers.OpenAI", return_value=fake_oai),
+            track_translation_speed(t_oai),
+        ):
+            o_text = _call_openai_compatible(
+                api_key="sk-fake",
+                base_url="https://api.openai.com/v1",
+                model="gpt-4o-mini",
+                system_prompt=None,
+                user_prompt="usr",
+            )
+        self.assertEqual(o_text, "Bản dịch OpenAI chuẩn.")
+        self.assertEqual(t_oai.completed_tokens, 77)
+        self.assertGreater(t_oai.final_tokens_per_sec(), 0.0)

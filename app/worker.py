@@ -17,9 +17,11 @@ from app.title_utils import (
     zh_numeral_to_int as _zh_numeral_to_int,
 )
 from app.translator import (
+    SpeedTracker,
     TranslationChunkResult,
     merge_glossary,
     polish_vietnamese_translation,
+    track_translation_speed,
     translate_book_metadata,
     translate_chunk_with_retry,
     validate_chunk_translation,
@@ -48,6 +50,7 @@ class _JobRunContext:
     skip_label: str
     custom_notes: str
     glossary: dict[str, Any] = field(default_factory=dict)
+    speed_tracker: Optional[SpeedTracker] = None
 
 
 class TranslationWorkerManager:
@@ -60,6 +63,7 @@ class TranslationWorkerManager:
         self._stop_events: Dict[str, threading.Event] = {}
         self._api_keys: Dict[str, str] = {}
         self._polish_api_keys: Dict[str, str] = {}
+        self._speed_trackers: Dict[str, SpeedTracker] = {}
 
     def set_api_key(self, job_id: str, api_key: str) -> None:
         with self._lock:
@@ -74,6 +78,11 @@ class TranslationWorkerManager:
         with self._lock:
             t = self._threads.get(job_id)
             return bool(t and t.is_alive())
+
+    def get_live_speed(self, job_id: str) -> Optional[float]:
+        with self._lock:
+            tracker = self._speed_trackers.get(job_id)
+        return tracker.current_tokens_per_sec() if tracker is not None else None
 
     def start_job(
         self,
@@ -231,11 +240,13 @@ class TranslationWorkerManager:
         target_total: int,
     ) -> None:
         completed_count = self.storage.recount_completed(ctx.job_id)
+        tps = ctx.speed_tracker.final_tokens_per_sec() if ctx.speed_tracker is not None else None
         self.storage.update_job_status(
             ctx.job_id,
             status="paused",
             completed_units=completed_count,
             finished_at=utc_now(),
+            last_tokens_per_sec=tps,
             status_message=(
                 f"Đã tạm dừng ({done_in_target}/{target_total} mục đã chọn hoàn tất)."
                 if ctx.selected_set is not None
@@ -445,11 +456,13 @@ class TranslationWorkerManager:
             if ctx.stop_event.is_set():
                 self.storage.update_chapter(ctx.job_id, unit_idx, status="pending")
                 completed_count = self.storage.recount_completed(ctx.job_id)
+                tps = ctx.speed_tracker.final_tokens_per_sec() if ctx.speed_tracker is not None else None
                 self.storage.update_job_status(
                     ctx.job_id,
                     status="paused",
                     completed_units=completed_count,
                     finished_at=utc_now(),
+                    last_tokens_per_sec=tps,
                     status_message=f"Đã tạm dừng ({completed_count}/{ctx.target_units} mục đã dịch).",
                 )
                 return None
@@ -535,11 +548,15 @@ class TranslationWorkerManager:
         return translated_title
 
     def _run_job(self, job_id: str, stop_event: threading.Event) -> None:
+        tracker = SpeedTracker()
+        with self._lock:
+            self._speed_trackers[job_id] = tracker
         try:
             job = self.storage.get_job(job_id)
             if not job:
                 return
             ctx = self._build_run_context(job_id, job, stop_event)
+            ctx.speed_tracker = tracker
 
             chapters = self.storage.get_chapters(job_id, only_completed=False)
             base_chapters = [
@@ -573,52 +590,57 @@ class TranslationWorkerManager:
                 )
                 return
 
-            skip_notes: list[str] = []
-            if already_done_indices:
-                skip_notes.append(f"đã dịch {len(already_done_indices)} mục ({format_unit_ranges(already_done_indices)})")
-            if skipped_in_scope:
-                skip_notes.append(f"bỏ qua {len(skipped_in_scope)} mục ({format_unit_ranges(skipped_in_scope)})")
-            if skip_notes and (ctx.selected_set is not None or skipped_in_scope):
-                self.storage.update_job_status(
-                    job_id,
-                    status="running",
-                    status_message=f"Giữ nguyên {'; '.join(skip_notes)} — chuẩn bị dịch {len(pending_chapters)} mục còn lại...",
-                )
+            self.storage.update_job_status(job_id, last_tokens_per_sec=0.0)
 
-            if not job.get("title_translated"):
-                if stop_event.is_set():
-                    self._pause_with_counts(ctx, done_in_target, target_total)
-                    return
-                self._translate_book_metadata_if_needed(ctx)
+            with track_translation_speed(tracker):
+                skip_notes: list[str] = []
+                if already_done_indices:
+                    skip_notes.append(f"đã dịch {len(already_done_indices)} mục ({format_unit_ranges(already_done_indices)})")
+                if skipped_in_scope:
+                    skip_notes.append(f"bỏ qua {len(skipped_in_scope)} mục ({format_unit_ranges(skipped_in_scope)})")
+                if skip_notes and (ctx.selected_set is not None or skipped_in_scope):
+                    self.storage.update_job_status(
+                        job_id,
+                        status="running",
+                        status_message=f"Giữ nguyên {'; '.join(skip_notes)} — chuẩn bị dịch {len(pending_chapters)} mục còn lại...",
+                    )
 
-            for ch in pending_chapters:
-                if stop_event.is_set():
-                    self._pause_with_counts(ctx, done_in_target, target_total)
-                    return
-                translated_title = self._translate_chapter(ctx, ch, done_in_target, target_total)
-                if translated_title is None:
-                    return
-                done_in_target += 1
+                if not job.get("title_translated"):
+                    if stop_event.is_set():
+                        self._pause_with_counts(ctx, done_in_target, target_total)
+                        return
+                    self._translate_book_metadata_if_needed(ctx)
+
+                for ch in pending_chapters:
+                    if stop_event.is_set():
+                        self._pause_with_counts(ctx, done_in_target, target_total)
+                        return
+                    translated_title = self._translate_chapter(ctx, ch, done_in_target, target_total)
+                    if translated_title is None:
+                        return
+                    done_in_target += 1
+                    completed_count = self.storage.recount_completed(job_id)
+                    self.storage.update_job_status(
+                        job_id,
+                        completed_units=completed_count,
+                        glossary=ctx.glossary,
+                        last_tokens_per_sec=tracker.final_tokens_per_sec(),
+                        status_message=self._format_completion_message(
+                            ctx, done_in_target, target_total, skipped_in_scope, translated_title=translated_title
+                        ),
+                    )
+
                 completed_count = self.storage.recount_completed(job_id)
                 self.storage.update_job_status(
                     job_id,
+                    status="completed",
                     completed_units=completed_count,
-                    glossary=ctx.glossary,
+                    finished_at=utc_now(),
+                    last_tokens_per_sec=tracker.final_tokens_per_sec(),
                     status_message=self._format_completion_message(
-                        ctx, done_in_target, target_total, skipped_in_scope, translated_title=translated_title
+                        ctx, done_in_target, target_total, skipped_in_scope, finished=True
                     ),
                 )
-
-            completed_count = self.storage.recount_completed(job_id)
-            self.storage.update_job_status(
-                job_id,
-                status="completed",
-                completed_units=completed_count,
-                finished_at=utc_now(),
-                status_message=self._format_completion_message(
-                    ctx, done_in_target, target_total, skipped_in_scope, finished=True
-                ),
-            )
 
         except InterruptedError:
             job = self.storage.get_job(job_id)
@@ -639,6 +661,7 @@ class TranslationWorkerManager:
                     status="paused",
                     completed_units=completed_count,
                     finished_at=utc_now(),
+                    last_tokens_per_sec=tracker.final_tokens_per_sec(),
                     status_message=pause_msg,
                 )
         except Exception as exc:
@@ -658,5 +681,10 @@ class TranslationWorkerManager:
                 completed_units=completed_count,
                 finished_at=utc_now(),
                 error_message=safe_err,
+                last_tokens_per_sec=tracker.final_tokens_per_sec(),
                 status_message=f"Gặp lỗi: {safe_err}",
             )
+        finally:
+            with self._lock:
+                if self._speed_trackers.get(job_id) is tracker:
+                    self._speed_trackers.pop(job_id, None)

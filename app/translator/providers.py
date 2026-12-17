@@ -17,6 +17,7 @@ from app.config import (
 )
 from app.security import redact_sensitive_error
 from app.translator.language import _approx_token_count
+from app.translator.metrics import get_active_speed_tracker
 from app.translator.validation import OllamaTimeoutError
 
 GEMINI_TIMEOUT_MS = 90_000
@@ -63,6 +64,7 @@ def _call_gemini(
 
     resolved_level = (thinking_level or _pkg.get_gemini_thinking_level()).strip().lower()
     thinking_config = _build_gemini_thinking_config(model, resolved_level)
+    t0 = time.perf_counter()
     with _pkg.genai.Client(
         api_key=api_key,
         http_options=genai_types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
@@ -76,9 +78,17 @@ def _call_gemini(
                 thinking_config=thinking_config,
             ),
         )
+    elapsed = max(0.001, time.perf_counter() - t0)
     text = getattr(response, "text", None)
     if not text:
         raise RuntimeError("Mô hình Gemini trả về nội dung rỗng.")
+    tracker = get_active_speed_tracker()
+    if tracker is not None:
+        usage = getattr(response, "usage_metadata", None)
+        out_tokens = getattr(usage, "candidates_token_count", None) if usage is not None else None
+        if not isinstance(out_tokens, int) or isinstance(out_tokens, bool) or out_tokens <= 0:
+            out_tokens = _approx_token_count(text)
+        tracker.record_completion(out_tokens, elapsed)
     return text
 
 
@@ -113,6 +123,7 @@ def _call_openai_compatible(
     if opts.get("extra_body"):
         req_kwargs["extra_body"] = dict(opts["extra_body"])
 
+    t0 = time.perf_counter()
     try:
         response = client.chat.completions.create(**req_kwargs)
     except Exception as exc:
@@ -128,11 +139,20 @@ def _call_openai_compatible(
                     f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
                 ) from exc
         raise
+    elapsed = max(0.001, time.perf_counter() - t0)
 
     choices = getattr(response, "choices", None) or []
     if not choices or not choices[0].message or not choices[0].message.content:
         raise RuntimeError("Mô hình OpenAI-compatible trả về nội dung rỗng.")
-    return choices[0].message.content
+    content = choices[0].message.content
+    tracker = get_active_speed_tracker()
+    if tracker is not None:
+        usage = getattr(response, "usage", None)
+        out_tokens = getattr(usage, "completion_tokens", None) if usage is not None else None
+        if not isinstance(out_tokens, int) or isinstance(out_tokens, bool) or out_tokens <= 0:
+            out_tokens = _approx_token_count(content)
+        tracker.record_completion(out_tokens, elapsed)
+    return content
 
 
 def _compute_ollama_limits(
@@ -270,12 +290,21 @@ def _call_ollama_native(
         )
         watcher_thread.start()
 
+    tracker = get_active_speed_tracker()
     parts: list[str] = []
     thinking_chars = 0
+    eval_count: Optional[int] = None
+    eval_duration_ns: Optional[int] = None
+    attempt_start = time.perf_counter()
     try:
         for _think_try in range(2):
             parts.clear()
             thinking_chars = 0
+            eval_count = None
+            eval_duration_ns = None
+            attempt_start = time.perf_counter()
+            if tracker is not None:
+                tracker.reset_stream()
             retry_without_think = False
             with client.stream("POST", chat_url, json=payload) as resp:
                 if resp.status_code == 404:
@@ -328,24 +357,40 @@ def _call_ollama_native(
                         delta = msg_obj.get("content") or ""
                         if delta:
                             parts.append(delta)
+                            if tracker is not None:
+                                tracker.record_stream_token()
                             if on_token:
                                 on_token(delta)
 
                         if obj.get("done"):
+                            raw_ec = obj.get("eval_count")
+                            raw_ed = obj.get("eval_duration")
+                            if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) and raw_ec > 0:
+                                eval_count = raw_ec
+                            if isinstance(raw_ed, int) and not isinstance(raw_ed, bool) and raw_ed > 0:
+                                eval_duration_ns = raw_ed
                             break
             if not retry_without_think:
                 break
     except InterruptedError:
+        if tracker is not None:
+            tracker.reset_stream()
         raise
     except OllamaTimeoutError:
+        if tracker is not None:
+            tracker.reset_stream()
         raise
     except httpx.ConnectError as exc:
+        if tracker is not None:
+            tracker.reset_stream()
         if stop_event and stop_event.is_set():
             raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.") from exc
         raise RuntimeError(
             "Không kết nối được tới Ollama. Vui lòng khởi động Ollama trước khi dịch."
         ) from exc
     except httpx.TimeoutException as exc:
+        if tracker is not None:
+            tracker.reset_stream()
         if stop_event and stop_event.is_set():
             raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.") from exc
         raise OllamaTimeoutError(
@@ -353,6 +398,8 @@ def _call_ollama_native(
             f"{int(stall_timeout)}s không có token mới). Nếu dùng CPU hãy chọn mô hình nhẹ hơn hoặc tăng OLLAMA_TIMEOUT_SECONDS trong .env."
         ) from exc
     except Exception as exc:
+        if tracker is not None:
+            tracker.reset_stream()
         if stop_event and stop_event.is_set():
             raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.") from exc
         raise
@@ -366,15 +413,25 @@ def _call_ollama_native(
             watcher_thread.join(timeout=0.5)
 
     if stop_event and stop_event.is_set():
+        if tracker is not None:
+            tracker.reset_stream()
         raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
 
     content = "".join(parts)
     if not content:
+        if tracker is not None:
+            tracker.reset_stream()
         if thinking_chars > 0:
             raise RuntimeError(
                 f"Mô hình '{model}' đã dùng hết giới hạn token cho phần suy nghĩ (thinking) nên chưa xuất nội dung trả lời."
             )
         raise RuntimeError("Mô hình Ollama trả về nội dung rỗng.")
+    if tracker is not None:
+        if eval_count is not None and eval_duration_ns is not None:
+            tracker.record_completion(eval_count, float(eval_duration_ns) / 1_000_000_000.0)
+        else:
+            out_tokens = eval_count if eval_count is not None else _approx_token_count(content)
+            tracker.record_completion(out_tokens, max(0.001, time.perf_counter() - attempt_start))
     return content
 
 

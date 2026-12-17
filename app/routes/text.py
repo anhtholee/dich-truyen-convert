@@ -127,6 +127,8 @@ def translate_text_endpoint(payload: TranslateTextRequest):
         "approx_token_count": prep["approx_token_count"],
         "chunks_used": result["chunks_used"],
         "elapsed_seconds": elapsed_seconds,
+        "tokens_per_sec": result.get("tokens_per_sec"),
+        "output_tokens": result.get("output_tokens", 0),
     }
 
 
@@ -170,6 +172,8 @@ async def translate_text_stream_endpoint(payload: TranslateTextRequest, request:
                     "approx_token_count": prep["approx_token_count"],
                     "chunks_used": result["chunks_used"],
                     "elapsed_seconds": elapsed_seconds,
+                    "tokens_per_sec": result.get("tokens_per_sec"),
+                    "output_tokens": result.get("output_tokens", 0),
                 }
             )
         except InterruptedError:
