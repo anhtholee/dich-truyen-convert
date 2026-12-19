@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dich-truyen-convert"
+version = "1.0.0"
+description = "Local AI novel and text translator (Web UI + CLI) to literary Vietnamese."
+requires-python = ">=3.10"
+
+[project.scripts]
+dichtruyen = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]

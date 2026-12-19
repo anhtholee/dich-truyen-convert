@@ -100,7 +100,12 @@ def _call_openai_compatible(
     system_prompt: Optional[str],
     user_prompt: str,
     sampling_options: Optional[dict[str, Any]] = None,
+    stop_event: Optional[threading.Event] = None,
+    on_token: Optional[Callable[[str], None]] = None,
 ) -> str:
+    if stop_event and stop_event.is_set():
+        raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
+
     clean_base = base_url.strip()
     kwargs: dict[str, Any] = {"api_key": api_key or "ollama", "timeout": 180.0}
     if clean_base:
@@ -120,32 +125,118 @@ def _call_openai_compatible(
     }
     if opts.get("top_p") is not None:
         req_kwargs["top_p"] = float(opts["top_p"])
+    if opts.get("seed") is not None and int(opts["seed"]) >= 0:
+        req_kwargs["seed"] = int(opts["seed"])
     if opts.get("extra_body"):
         req_kwargs["extra_body"] = dict(opts["extra_body"])
 
+    def _raise_friendly_local_error(exc: Exception) -> None:
+        msg = str(exc).lower()
+        is_ollama = is_local_ollama_url(clean_base)
+        is_local = is_ollama or any(tok in clean_base.lower() for tok in ("localhost", "127.0.0.1", "::1", "host.docker.internal"))
+        if is_local:
+            if any(tok in msg for tok in ("connect", "refused", "10061", "newconnectionerror")):
+                if is_ollama:
+                    raise RuntimeError(
+                        "Không kết nối được tới Ollama. Vui lòng khởi động Ollama trước khi dịch."
+                    ) from exc
+                raise RuntimeError(
+                    "Không kết nối được tới máy chủ AI cục bộ (llama-server / OpenAI-compatible). "
+                    "Vui lòng khởi động llama-server trước khi dịch."
+                ) from exc
+            if getattr(exc, "status_code", None) == 404 or "not found" in msg or " 404" in msg:
+                if is_ollama:
+                    raise RuntimeError(
+                        f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
+                    ) from exc
+                raise RuntimeError(
+                    f"Máy chủ AI cục bộ không tìm thấy mô hình '{model}' hoặc endpoint /v1/chat/completions."
+                ) from exc
+        raise exc
+
+    use_stream = on_token is not None or stop_event is not None
+    tracker = get_active_speed_tracker()
     t0 = time.perf_counter()
+
+    if use_stream:
+        stream_kwargs = {**req_kwargs, "stream": True, "stream_options": {"include_usage": True}}
+        try:
+            stream = client.chat.completions.create(**stream_kwargs)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "stream_options" in msg or getattr(exc, "status_code", None) in {400, 422}:
+                stream_kwargs.pop("stream_options", None)
+                try:
+                    stream = client.chat.completions.create(**stream_kwargs)
+                except Exception as exc2:
+                    _raise_friendly_local_error(exc2)
+            else:
+                _raise_friendly_local_error(exc)
+
+        parts: list[str] = []
+        usage_tokens: Optional[int] = None
+        if tracker is not None:
+            tracker.reset_stream()
+        try:
+            for chunk in stream:
+                if stop_event and stop_event.is_set():
+                    close_fn = getattr(stream, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+                    raise InterruptedError("Đã tạm dừng/hủy theo yêu cầu.")
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    ct = getattr(chunk_usage, "completion_tokens", None)
+                    if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
+                        usage_tokens = ct
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                tok = getattr(delta, "content", None) if delta is not None else None
+                if tok:
+                    parts.append(tok)
+                    if tracker is not None:
+                        tracker.record_stream_token()
+                    if on_token is not None:
+                        on_token(tok)
+        except InterruptedError:
+            if tracker is not None:
+                tracker.reset_stream()
+            raise
+        except Exception as exc:
+            if tracker is not None:
+                tracker.reset_stream()
+            _raise_friendly_local_error(exc)
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+        elapsed = max(0.001, time.perf_counter() - t0)
+        content = "".join(parts)
+        if not content:
+            if tracker is not None:
+                tracker.reset_stream()
+            raise RuntimeError("Mô hình OpenAI-compatible trả về nội dung rỗng.")
+        if tracker is not None:
+            out_tokens = usage_tokens if usage_tokens is not None else _approx_token_count(content)
+            tracker.record_completion(out_tokens, elapsed)
+        return content
+
     try:
         response = client.chat.completions.create(**req_kwargs)
     except Exception as exc:
-        msg = str(exc).lower()
-        is_local = any(tok in clean_base.lower() for tok in ("localhost", "127.0.0.1", "11434"))
-        if is_local:
-            if any(tok in msg for tok in ("connect", "refused", "10061", "newconnectionerror")):
-                raise RuntimeError(
-                    "Không kết nối được tới Ollama. Vui lòng khởi động Ollama trước khi dịch."
-                ) from exc
-            if getattr(exc, "status_code", None) == 404 or "not found" in msg or " 404" in msg:
-                raise RuntimeError(
-                    f"Chưa tìm thấy mô hình '{model}' trong Ollama. Hãy chạy lệnh: ollama pull {model}"
-                ) from exc
-        raise
+        _raise_friendly_local_error(exc)
     elapsed = max(0.001, time.perf_counter() - t0)
 
     choices = getattr(response, "choices", None) or []
     if not choices or not choices[0].message or not choices[0].message.content:
         raise RuntimeError("Mô hình OpenAI-compatible trả về nội dung rỗng.")
     content = choices[0].message.content
-    tracker = get_active_speed_tracker()
     if tracker is not None:
         usage = getattr(response, "usage", None)
         out_tokens = getattr(usage, "completion_tokens", None) if usage is not None else None
@@ -480,4 +571,6 @@ def _invoke_llm(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         sampling_options=sampling_options,
+        stop_event=stop_event,
+        on_token=on_token,
     )

@@ -21,8 +21,9 @@ class JobStorage(JobAuditMixin):
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
@@ -321,25 +322,49 @@ class JobStorage(JobAuditMixin):
                 return None
             return self._hydrate_job_row(conn, row)
 
-    def list_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_jobs(self, limit: int = 20, *, include_hidden: bool = False) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, filename, title, source_format, split_mode, has_chapters,
-                       total_units, target_units, selected_units_json, skipped_units_json, completed_units, current_unit,
-                       provider, model, source_lang, genre, include_footnotes, status, status_message,
-                       error_message, created_at, updated_at
-                FROM jobs
-                WHERE COALESCE(hidden_in_history, 0) = 0
-                ORDER BY created_at DESC LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            if include_hidden:
+                rows = conn.execute(
+                    """
+                    SELECT id, filename, title, source_format, split_mode, has_chapters,
+                           total_units, target_units, selected_units_json, skipped_units_json, completed_units, current_unit,
+                           provider, model, model_preset, polish_mode, source_lang, genre, include_footnotes,
+                           status, status_message, error_message, last_tokens_per_sec,
+                           COALESCE(hidden_in_history, 0) AS hidden_in_history,
+                           created_at, updated_at
+                    FROM jobs
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, filename, title, source_format, split_mode, has_chapters,
+                           total_units, target_units, selected_units_json, skipped_units_json, completed_units, current_unit,
+                           provider, model, model_preset, polish_mode, source_lang, genre, include_footnotes,
+                           status, status_message, error_message, last_tokens_per_sec,
+                           COALESCE(hidden_in_history, 0) AS hidden_in_history,
+                           created_at, updated_at
+                    FROM jobs
+                    WHERE COALESCE(hidden_in_history, 0) = 0
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
             out = []
             for r in rows:
                 d = dict(r)
                 d["has_chapters"] = bool(d["has_chapters"])
                 d["include_footnotes"] = bool(d["include_footnotes"])
+                d["hidden_in_history"] = bool(d.get("hidden_in_history", 0))
+                raw_tps = d.get("last_tokens_per_sec")
+                try:
+                    tps_val = float(raw_tps) if raw_tps is not None else 0.0
+                except (TypeError, ValueError):
+                    tps_val = 0.0
+                d["last_tokens_per_sec"] = round(tps_val, 1) if tps_val > 0 else None
                 selected_units = parse_int_list_json(d.pop("selected_units_json", ""))
                 skipped_units = parse_int_list_json(d.pop("skipped_units_json", ""))
                 d["selected_units"] = selected_units

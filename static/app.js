@@ -3,8 +3,10 @@
     appContainer: document.getElementById("appContainer"),
     tabBtnFile: document.getElementById("tabBtnFile"),
     tabBtnText: document.getElementById("tabBtnText"),
+    tabBtnCover: document.getElementById("tabBtnCover"),
     fileTabPanel: document.getElementById("fileTabPanel"),
     textTabPanel: document.getElementById("textTabPanel"),
+    coverTabPanel: document.getElementById("coverTabPanel"),
     fileInput: document.getElementById("fileInput"),
     inspectStatus: document.getElementById("inspectStatus"),
     fileSummary: document.getElementById("fileSummary"),
@@ -85,6 +87,20 @@
     textOutputContent: document.getElementById("textOutputContent"),
     textFootnotesWrap: document.getElementById("textFootnotesWrap"),
     textFootnotesContent: document.getElementById("textFootnotesContent"),
+    coverBookInput: document.getElementById("coverBookInput"),
+    coverImageInput: document.getElementById("coverImageInput"),
+    coverPdfFitField: document.getElementById("coverPdfFitField"),
+    coverPdfFitSelect: document.getElementById("coverPdfFitSelect"),
+    coverErrorBox: document.getElementById("coverErrorBox"),
+    coverStatusBox: document.getElementById("coverStatusBox"),
+    coverNewMeta: document.getElementById("coverNewMeta"),
+    coverNewFrame: document.getElementById("coverNewFrame"),
+    coverExistingTitle: document.getElementById("coverExistingTitle"),
+    coverExistingMeta: document.getElementById("coverExistingMeta"),
+    coverExistingFrame: document.getElementById("coverExistingFrame"),
+    coverStackBadge: document.getElementById("coverStackBadge"),
+    applyCoverBtn: document.getElementById("applyCoverBtn"),
+    coverClearBtn: document.getElementById("coverClearBtn"),
   };
 
   let defaults = {
@@ -1202,20 +1218,28 @@
   }
 
   function switchTab(tabName) {
-    const isText = tabName === "text";
+    const mode = tabName === "text" ? "text" : tabName === "cover" ? "cover" : "file";
+    const isFile = mode === "file";
+    const isText = mode === "text";
+    const isCover = mode === "cover";
     if (els.tabBtnFile) {
-      els.tabBtnFile.classList.toggle("active", !isText);
-      els.tabBtnFile.setAttribute("aria-selected", String(!isText));
+      els.tabBtnFile.classList.toggle("active", isFile);
+      els.tabBtnFile.setAttribute("aria-selected", String(isFile));
     }
     if (els.tabBtnText) {
       els.tabBtnText.classList.toggle("active", isText);
       els.tabBtnText.setAttribute("aria-selected", String(isText));
     }
-    if (els.fileTabPanel) els.fileTabPanel.classList.toggle("hidden", isText);
+    if (els.tabBtnCover) {
+      els.tabBtnCover.classList.toggle("active", isCover);
+      els.tabBtnCover.setAttribute("aria-selected", String(isCover));
+    }
+    if (els.fileTabPanel) els.fileTabPanel.classList.toggle("hidden", !isFile);
     if (els.textTabPanel) els.textTabPanel.classList.toggle("hidden", !isText);
+    if (els.coverTabPanel) els.coverTabPanel.classList.toggle("hidden", !isCover);
     if (els.appContainer) els.appContainer.classList.toggle("wide-mode", isText);
     try {
-      localStorage.setItem(TAB_STORAGE_KEY, isText ? "text" : "file");
+      localStorage.setItem(TAB_STORAGE_KEY, mode);
     } catch (_) {}
   }
 
@@ -1445,8 +1469,9 @@
 
     let initialTab = "file";
     try {
-      if (localStorage.getItem(TAB_STORAGE_KEY) === "text") {
-        initialTab = "text";
+      const savedTab = localStorage.getItem(TAB_STORAGE_KEY);
+      if (savedTab === "text" || savedTab === "cover") {
+        initialTab = savedTab;
       }
     } catch (_) {}
     switchTab(initialTab);
@@ -1669,6 +1694,7 @@
 
   if (els.tabBtnFile) els.tabBtnFile.addEventListener("click", () => switchTab("file"));
   if (els.tabBtnText) els.tabBtnText.addEventListener("click", () => switchTab("text"));
+  if (els.tabBtnCover) els.tabBtnCover.addEventListener("click", () => switchTab("cover"));
 
   if (els.textSourceInput) {
     els.textSourceInput.addEventListener("input", () => {
@@ -2033,6 +2059,333 @@
       link.click();
       document.body.removeChild(link);
       setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+  }
+
+  // ---- Tab 3: Thêm bìa sách ----
+  let coverBookFile = null;
+  let coverImageFile = null;
+  let coverPreviewObjectUrl = null;
+  let coverBusy = false;
+
+  function formatBytesCompact(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function setCoverError(message) {
+    if (!els.coverErrorBox) return;
+    if (message) {
+      els.coverErrorBox.textContent = message;
+      els.coverErrorBox.classList.remove("hidden");
+    } else {
+      els.coverErrorBox.textContent = "";
+      els.coverErrorBox.classList.add("hidden");
+    }
+  }
+
+  function setCoverStatus(message) {
+    if (els.coverStatusBox) {
+      els.coverStatusBox.textContent = message || "";
+    }
+  }
+
+  function syncCoverControls() {
+    const canApply = Boolean(coverBookFile && coverImageFile && !coverBusy);
+    if (els.applyCoverBtn) els.applyCoverBtn.disabled = !canApply;
+    if (els.coverBookInput) els.coverBookInput.disabled = coverBusy;
+    if (els.coverImageInput) els.coverImageInput.disabled = coverBusy;
+    if (els.coverPdfFitSelect) els.coverPdfFitSelect.disabled = coverBusy;
+    if (els.coverClearBtn) els.coverClearBtn.disabled = coverBusy;
+  }
+
+  function clearCoverPreviewUrl() {
+    if (coverPreviewObjectUrl) {
+      URL.revokeObjectURL(coverPreviewObjectUrl);
+      coverPreviewObjectUrl = null;
+    }
+  }
+
+  function resetCoverExistingPreview(placeholderText = "Chưa chọn file sách") {
+    if (els.coverExistingTitle) els.coverExistingTitle.textContent = "Trang đầu / Bìa hiện tại";
+    if (els.coverExistingMeta) els.coverExistingMeta.textContent = "";
+    if (els.coverExistingFrame) {
+      els.coverExistingFrame.classList.add("is-empty");
+      els.coverExistingFrame.innerHTML = "";
+      const span = document.createElement("span");
+      span.className = "muted";
+      span.textContent = placeholderText;
+      els.coverExistingFrame.appendChild(span);
+    }
+    if (els.coverStackBadge) {
+      els.coverStackBadge.textContent = "";
+      els.coverStackBadge.classList.add("hidden");
+    }
+  }
+
+  function parseDownloadFilename(contentDisposition, fallbackName) {
+    if (!contentDisposition) return fallbackName;
+    const utf8Match = contentDisposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    if (utf8Match && utf8Match[1]) {
+      try {
+        return decodeURIComponent(utf8Match[1].trim());
+      } catch (_) {}
+    }
+    const basicMatch = contentDisposition.match(/filename\s*=\s*"?([^";]+)"?/i);
+    if (basicMatch && basicMatch[1]) return basicMatch[1].trim();
+    return fallbackName;
+  }
+
+  if (els.coverBookInput) {
+    els.coverBookInput.addEventListener("change", async () => {
+      const file = els.coverBookInput.files && els.coverBookInput.files[0];
+      coverBookFile = null;
+      setCoverError("");
+      setCoverStatus("");
+      resetCoverExistingPreview();
+      if (els.coverPdfFitField) els.coverPdfFitField.classList.add("hidden");
+      syncCoverControls();
+      if (!file) return;
+
+      const lowerName = (file.name || "").toLowerCase();
+      if (!lowerName.endsWith(".pdf") && !lowerName.endsWith(".epub") && !lowerName.endsWith(".docx")) {
+        setCoverError(
+          "Định dạng này chưa được hỗ trợ thêm bìa trực tiếp. Hỗ trợ: PDF, EPUB, DOCX."
+        );
+        return;
+      }
+
+      if (els.coverPdfFitField && lowerName.endsWith(".pdf")) {
+        els.coverPdfFitField.classList.remove("hidden");
+      }
+
+      coverBusy = true;
+      syncCoverControls();
+      setCoverStatus("Đang kiểm tra file sách và tải ảnh xem trước...");
+
+      try {
+        const fd = new FormData();
+        fd.append("file", file);
+        const res = await fetch("/api/cover/inspect", { method: "POST", body: fd });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload.detail || "Không thể đọc file sách.");
+        }
+        coverBookFile = file;
+        if (els.coverExistingTitle) {
+          els.coverExistingTitle.textContent = payload.preview_label || "Trang đầu / Bìa hiện tại";
+        }
+        if (els.coverExistingMeta) {
+          const fmt = String(payload.format || "").toUpperCase();
+          const unitLabel = fmt === "PDF" ? "trang" : fmt === "EPUB" ? "mục" : "đoạn";
+          els.coverExistingMeta.textContent = `${fmt} • ${payload.page_count || 0} ${unitLabel} • ${formatBytesCompact(file.size)}`;
+        }
+        if (els.coverExistingFrame) {
+          els.coverExistingFrame.innerHTML = "";
+          if (payload.existing_preview_data_url) {
+            const img = document.createElement("img");
+            img.src = payload.existing_preview_data_url;
+            img.alt = "Bìa/Trang đầu hiện tại";
+            els.coverExistingFrame.classList.remove("is-empty");
+            els.coverExistingFrame.appendChild(img);
+          } else {
+            els.coverExistingFrame.classList.add("is-empty");
+            const span = document.createElement("span");
+            span.className = "muted";
+            span.textContent = "Chưa có ảnh xem trước bìa cũ (sẽ chèn bìa mới lên Trang 1)";
+            els.coverExistingFrame.appendChild(span);
+          }
+        }
+        if (els.coverStackBadge) {
+          els.coverStackBadge.textContent = payload.has_existing_cover
+            ? "Đã phát hiện bìa/ảnh cũ — bìa mới sẽ chồng lên Trang 1, bìa cũ giữ nguyên ở Trang 2."
+            : "Bìa mới sẽ được thêm làm Trang 1 và đặt làm thumbnail chính của sách.";
+          els.coverStackBadge.classList.remove("hidden");
+        }
+        setCoverStatus(`Đã tải "${file.name}". Chọn ảnh bìa mới để tiếp tục.`);
+      } catch (err) {
+        coverBookFile = null;
+        if (els.coverPdfFitField) els.coverPdfFitField.classList.add("hidden");
+        setCoverError(err.message || "Không thể kiểm tra file sách.");
+        setCoverStatus("");
+      } finally {
+        coverBusy = false;
+        syncCoverControls();
+      }
+    });
+  }
+
+  if (els.coverImageInput) {
+    els.coverImageInput.addEventListener("change", () => {
+      const file = els.coverImageInput.files && els.coverImageInput.files[0];
+      clearCoverPreviewUrl();
+      coverImageFile = null;
+      setCoverError("");
+      if (els.coverNewMeta) els.coverNewMeta.textContent = "";
+      if (els.coverNewFrame) {
+        els.coverNewFrame.classList.add("is-empty");
+        els.coverNewFrame.innerHTML = "";
+      }
+      if (!file) {
+        if (els.coverNewFrame) {
+          const span = document.createElement("span");
+          span.className = "muted";
+          span.textContent = "Chưa chọn ảnh bìa";
+          els.coverNewFrame.appendChild(span);
+        }
+        syncCoverControls();
+        return;
+      }
+
+      const lowerName = (file.name || "").toLowerCase();
+      if (
+        !lowerName.endsWith(".png") &&
+        !lowerName.endsWith(".jpg") &&
+        !lowerName.endsWith(".jpeg") &&
+        !lowerName.endsWith(".webp")
+      ) {
+        setCoverError("Định dạng ảnh chưa được hỗ trợ. Hỗ trợ: PNG, JPG, JPEG, WEBP.");
+        syncCoverControls();
+        return;
+      }
+
+      coverImageFile = file;
+      coverPreviewObjectUrl = URL.createObjectURL(file);
+      const img = document.createElement("img");
+      img.src = coverPreviewObjectUrl;
+      img.alt = "Xem trước ảnh bìa mới";
+      img.onload = () => {
+        if (els.coverNewMeta) {
+          els.coverNewMeta.textContent = `${img.naturalWidth}×${img.naturalHeight} px • ${formatBytesCompact(file.size)}`;
+        }
+      };
+      if (els.coverNewFrame) {
+        els.coverNewFrame.classList.remove("is-empty");
+        els.coverNewFrame.appendChild(img);
+      }
+      syncCoverControls();
+    });
+  }
+
+  function convertWebpFileToPng(file) {
+    return new Promise((resolve, reject) => {
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth || img.width;
+          canvas.height = img.naturalHeight || img.height;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("Không thể khởi tạo canvas chuyển đổi .webp.");
+          ctx.drawImage(img, 0, 0);
+          canvas.toBlob(
+            (blob) => {
+              URL.revokeObjectURL(objUrl);
+              if (!blob) {
+                reject(new Error("Không thể chuyển đổi ảnh .webp sang .png."));
+                return;
+              }
+              const stem = file.name.replace(/\.webp$/i, "") || "cover";
+              resolve(new File([blob], `${stem}.png`, { type: "image/png" }));
+            },
+            "image/png"
+          );
+        } catch (err) {
+          URL.revokeObjectURL(objUrl);
+          reject(err);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        reject(new Error("Không thể đọc ảnh .webp (file bị hỏng)."));
+      };
+      img.src = objUrl;
+    });
+  }
+
+  if (els.applyCoverBtn) {
+    els.applyCoverBtn.addEventListener("click", async () => {
+      if (!coverBookFile || !coverImageFile || coverBusy) return;
+      setCoverError("");
+      coverBusy = true;
+      syncCoverControls();
+      const origLabel = els.applyCoverBtn.textContent;
+      els.applyCoverBtn.textContent = "Đang gắn bìa...";
+      setCoverStatus("Đang chèn bìa mới lên Trang 1 và giữ nguyên bìa cũ...");
+
+      try {
+        let uploadCoverFile = coverImageFile;
+        if (/\.webp$/i.test(coverImageFile.name || "") || coverImageFile.type === "image/webp") {
+          setCoverStatus("Đang chuyển ảnh .webp sang .png để tương thích mọi trình đọc...");
+          uploadCoverFile = await convertWebpFileToPng(coverImageFile);
+        }
+        const fd = new FormData();
+        fd.append("file", coverBookFile);
+        fd.append("cover", uploadCoverFile);
+        fd.append("pdf_fit", (els.coverPdfFitSelect && els.coverPdfFitSelect.value) || "match_image");
+
+        const res = await fetch("/api/cover/apply", { method: "POST", body: fd });
+        if (!res.ok) {
+          const payload = await res.json().catch(() => ({}));
+          throw new Error(payload.detail || "Không thể thêm bìa sách.");
+        }
+
+        const blob = await res.blob();
+        const dotIdx = coverBookFile.name.lastIndexOf(".");
+        const stem = dotIdx > 0 ? coverBookFile.name.slice(0, dotIdx) : coverBookFile.name;
+        const ext = dotIdx > 0 ? coverBookFile.name.slice(dotIdx) : ".pdf";
+        const fallbackName = `${stem}_bia${ext}`;
+        const downloadName = parseDownloadFilename(
+          res.headers.get("content-disposition"),
+          fallbackName
+        );
+
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = downloadName;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+
+        setCoverStatus(`✓ Hoàn tất! Đã tải xuống "${downloadName}" (${formatBytesCompact(blob.size)}).`);
+      } catch (err) {
+        setCoverError(err.message || "Không thể thêm bìa sách.");
+        setCoverStatus("");
+      } finally {
+        coverBusy = false;
+        els.applyCoverBtn.textContent = origLabel;
+        syncCoverControls();
+      }
+    });
+  }
+
+  if (els.coverClearBtn) {
+    els.coverClearBtn.addEventListener("click", () => {
+      if (coverBusy) return;
+      clearCoverPreviewUrl();
+      coverBookFile = null;
+      coverImageFile = null;
+      if (els.coverBookInput) els.coverBookInput.value = "";
+      if (els.coverImageInput) els.coverImageInput.value = "";
+      if (els.coverPdfFitField) els.coverPdfFitField.classList.add("hidden");
+      if (els.coverNewMeta) els.coverNewMeta.textContent = "";
+      if (els.coverNewFrame) {
+        els.coverNewFrame.classList.add("is-empty");
+        els.coverNewFrame.innerHTML = "";
+        const span = document.createElement("span");
+        span.className = "muted";
+        span.textContent = "Chưa chọn ảnh bìa";
+        els.coverNewFrame.appendChild(span);
+      }
+      resetCoverExistingPreview();
+      setCoverError("");
+      setCoverStatus("");
+      syncCoverControls();
     });
   }
 

@@ -16,7 +16,7 @@ from app.config import (
     get_text_translation_max_words,
 )
 from app.parsers import SUPPORTED_EXTENSIONS
-from app.routes import jobs_router, text_router
+from app.routes import cover_router, jobs_router, text_router
 from app.storage import JobStorage
 from app.translator import GENRE_LABELS, SOURCE_LANG_LABELS
 from app.worker import TranslationWorkerManager
@@ -95,3 +95,4 @@ def get_defaults():
 
 app.include_router(text_router)
 app.include_router(jobs_router)
+app.include_router(cover_router)

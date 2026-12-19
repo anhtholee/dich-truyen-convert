@@ -174,6 +174,15 @@ class TranslationWorkerManager:
                 return True
         return False
 
+    def wait_job(self, job_id: str, timeout: Optional[float] = None) -> bool:
+        """Wait for a running job thread to terminate. Returns True if finished."""
+        with self._lock:
+            t = self._threads.get(job_id)
+        if t is None:
+            return True
+        t.join(timeout=timeout)
+        return not t.is_alive()
+
     def _resolve_polish_config(
         self,
         job_id: str,

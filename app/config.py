@@ -4,6 +4,7 @@ import os
 import threading
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 from dotenv import dotenv_values, load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -23,10 +24,12 @@ DEFAULT_PROVIDER = os.getenv("DEFAULT_PROVIDER", "gemini")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "gemini-2.5-flash")
 DEFAULT_BASE_URL = os.getenv("DEFAULT_BASE_URL", "")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+LLAMA_SERVER_BASE_URL = os.getenv("LLAMA_SERVER_BASE_URL", "http://127.0.0.1:8080/v1")
 HUNYUAN_MODEL = os.getenv("HUNYUAN_MODEL", "demonbyron/HY-MT1.5-1.8B")
 GEMMA4_E2B_MODEL = os.getenv("GEMMA4_E2B_MODEL", "gemma4:e2b")
 GEMMA4_E4B_MODEL = os.getenv("GEMMA4_E4B_MODEL", "gemma4:e4b")
-VALID_POLISH_MODES = {"gemma4_e2b", "gemma4_e4b", "default"}
+LLAMA_CPP_GEMMA4_E4B_MODEL = os.getenv("LLAMA_CPP_GEMMA4_E4B_MODEL", "gemma-4-E4B-it")
+VALID_POLISH_MODES = {"gemma4_e2b", "gemma4_e4b", "gemma4_e4b_llamacpp", "default"}
 GEMINI_THINKING_LEVEL = (os.getenv("GEMINI_THINKING_LEVEL", "minimal") or "minimal").strip().lower()
 VALID_GEMINI_THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -160,12 +163,39 @@ def get_ollama_runtime_config() -> dict[str, Any]:
     }
 
 
-def is_local_ollama_url(base_url: str) -> bool:
-    """Return True when base_url targets a local/Docker Ollama instance."""
-    clean = (base_url or "").strip().lower()
+def _normalize_host_port(url: str) -> tuple[str, Optional[int], str]:
+    clean = (url or "").strip()
     if not clean:
+        return "", None, ""
+    candidate = clean if "://" in clean else f"http://{clean}"
+    try:
+        parsed = urlparse(candidate)
+    except ValueError:
+        return "", None, ""
+    host = (parsed.hostname or "").strip().lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    path = (parsed.path or "").strip().lower().rstrip("/")
+    return host, port, path
+
+
+def is_local_ollama_url(base_url: str) -> bool:
+    """Return True when base_url targets an Ollama server (not llama-server or other local OpenAI servers)."""
+    host, port, path = _normalize_host_port(base_url)
+    if not host:
         return False
-    return any(tok in clean for tok in ("localhost", "127.0.0.1", "::1", "host.docker.internal", ":11434"))
+    if port == 11434 or path.endswith("/api/chat") or path.endswith("/api"):
+        return True
+    configured_ollama = _read_env_var("OLLAMA_BASE_URL", OLLAMA_BASE_URL) or "http://localhost:11434/v1"
+    cfg_host, cfg_port, _ = _normalize_host_port(configured_ollama)
+    local_hosts = {"localhost", "127.0.0.1", "::1", "host.docker.internal"}
+    if cfg_host and host in local_hosts and cfg_host in local_hosts and port is not None and port == cfg_port:
+        return True
+    if cfg_host and host == cfg_host and port == cfg_port:
+        return True
+    return False
 
 
 def get_ollama_native_chat_url(base_url: str) -> str:
@@ -283,9 +313,11 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
     """Return the available translation model presets (configured via backend/.env)."""
     env_provider, env_model, env_base_url = env_ai_config or get_env_ai_config()
     ollama_url = _read_env_var("OLLAMA_BASE_URL", OLLAMA_BASE_URL) or "http://localhost:11434/v1"
+    llama_server_url = _read_env_var("LLAMA_SERVER_BASE_URL", LLAMA_SERVER_BASE_URL) or "http://127.0.0.1:8080/v1"
     hunyuan_model = _read_env_var("HUNYUAN_MODEL", HUNYUAN_MODEL) or "demonbyron/HY-MT1.5-1.8B"
     gemma4_e2b_model = _read_env_var("GEMMA4_E2B_MODEL", GEMMA4_E2B_MODEL) or "gemma4:e2b"
     gemma4_e4b_model = _read_env_var("GEMMA4_E4B_MODEL", GEMMA4_E4B_MODEL) or "gemma4:e4b"
+    llama_gemma4_e4b_model = _read_env_var("LLAMA_CPP_GEMMA4_E4B_MODEL", LLAMA_CPP_GEMMA4_E4B_MODEL) or "gemma-4-E4B-it"
     ollama_cfg = get_ollama_runtime_config()
     scale = ollama_cfg["chunk_scale"]
     ollama_sampling: dict[str, Any] = {
@@ -297,6 +329,18 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
     if ollama_cfg["seed"] is not None:
         ollama_sampling["seed"] = ollama_cfg["seed"]
 
+    llama_cpp_sampling: dict[str, Any] = {
+        "temperature": ollama_cfg["temperature"],
+        "top_p": ollama_cfg["top_p"],
+        "extra_body": {
+            "chat_template_kwargs": {"enable_thinking": False},
+            "top_k": ollama_cfg["top_k"],
+            "repeat_penalty": ollama_cfg["repeat_penalty"],
+        },
+    }
+    if ollama_cfg["seed"] is not None:
+        llama_cpp_sampling["seed"] = ollama_cfg["seed"]
+
     def _scaled_chars(base: int) -> int:
         return max(200, int(round(base * scale)))
 
@@ -304,6 +348,7 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
         return {
             "id": preset_id,
             "label": label,
+            "backend": "ollama",
             "provider": "openai_compatible",
             "model": model,
             "base_url": ollama_url,
@@ -329,6 +374,7 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
         {
             "id": "default",
             "label": default_label,
+            "backend": "gemini" if env_provider == "gemini" else ("ollama" if is_local_ollama_url(env_base_url) else "openai_compatible"),
             "provider": env_provider,
             "model": env_model,
             "base_url": env_base_url,
@@ -355,8 +401,27 @@ def get_model_presets(env_ai_config: Optional[tuple[str, str, str]] = None) -> l
             "Chạy local qua Ollama (Gemma 4 E4B chất lượng cao hơn E2B, tắt thinking) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc, Tiếng Anh và dùng làm Pass 2 cho HY-MT1.5.",
         ),
         {
+            "id": "gemma4_e4b_llamacpp",
+            "label": f"Gemma 4 E4B — llama.cpp Local ({llama_gemma4_e4b_model})",
+            "backend": "llama_cpp",
+            "provider": "openai_compatible",
+            "model": llama_gemma4_e4b_model,
+            "base_url": llama_server_url,
+            "prompt_profile": "compact_local_llm",
+            "is_local_ollama": False,
+            "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
+            "supports_genre": True,
+            "supports_footnotes": False,
+            "supports_glossary_extraction": False,
+            "max_chunk_chars": _scaled_chars(1500),
+            "max_chunk_chars_zh": _scaled_chars(1000),
+            "sampling_options": llama_cpp_sampling,
+            "hint": "Chạy local qua llama-server (llama.cpp Vulkan/CPU, tắt thinking) — hỗ trợ Convert Hán Việt, Tiếng Trung gốc, Tiếng Anh và dùng làm Pass 2 cho HY-MT1.5.",
+        },
+        {
             "id": "hy_mt_1_5",
             "label": f"Hunyuan MT 1.5 1.8B — Ollama Local ({hunyuan_model})",
+            "backend": "ollama",
             "provider": "openai_compatible",
             "model": hunyuan_model,
             "base_url": ollama_url,
@@ -424,6 +489,15 @@ def resolve_model_preset(
 
     if model:
         model_lc = model.strip().lower()
+        clean_url = (base_url or "").strip().rstrip("/").lower()
+        if clean_url:
+            for p in presets:
+                if (
+                    p["model"].strip().lower() == model_lc
+                    and (not provider or p["provider"] == provider)
+                    and (p.get("base_url") or "").strip().rstrip("/").lower() == clean_url
+                ):
+                    return dict(p)
         for p in presets:
             if p["model"].strip().lower() == model_lc and (not provider or p["provider"] == provider):
                 return dict(p)

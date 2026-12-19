@@ -5,7 +5,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Dịch Truyện convert • Trung • Anh</title>
-  <link rel="stylesheet" href="/static/styles.css?v=18" />
+  <link rel="stylesheet" href="/static/styles.css?v=19" />
 </head>
 
 <body>
@@ -21,6 +21,8 @@
         File Truyện</button>
       <button id="tabBtnText" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="text">Dịch Văn
         Bản</button>
+      <button id="tabBtnCover" type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="cover">Thêm bìa
+        sách</button>
     </nav>
 
     <div id="fileTabPanel" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnFile">
@@ -77,6 +79,7 @@
             <option value="gemma4_e2b">Gemma 4 E2B — Ollama Local (nhẹ, chỉnh xưng hô &amp; mượt văn)</option>
             <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)
             </option>
+            <option value="gemma4_e4b_llamacpp">Gemma 4 E4B — llama.cpp Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)</option>
             <option value="default">Gemini — Cloud (nhanh &amp; chỉnh xưng hô chuẩn nhất)</option>
           </select>
         </div>
@@ -232,6 +235,7 @@
             <option value="gemma4_e2b">Gemma 4 E2B — Ollama Local (nhẹ, chỉnh xưng hô &amp; mượt văn)</option>
             <option value="gemma4_e4b">Gemma 4 E4B — Ollama Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)
             </option>
+            <option value="gemma4_e4b_llamacpp">Gemma 4 E4B — llama.cpp Local (chất lượng cao hơn E2B, chỉnh xưng hô &amp; mượt văn)</option>
             <option value="default">Gemini — Cloud (nhanh &amp; chỉnh xưng hô chuẩn nhất)</option>
           </select>
         </div>
@@ -293,9 +297,76 @@
         </section>
       </div>
     </div>
+
+    <div id="coverTabPanel" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnCover">
+      <section class="card">
+        <div class="section-title">Thêm bìa sách / Thumbnail (chồng bìa mới lên Trang 1)</div>
+        <p class="muted cover-intro">Chọn file sách và ảnh bìa mới. Nếu sách đã có bìa sẵn, bìa cũ sẽ được <strong>giữ
+            nguyên ở Trang 2</strong> và bìa mới sẽ đặt lên <strong>Trang 1</strong> (đồng thời cập nhật metadata bìa
+          hiển thị trong trình đọc).</p>
+
+        <div class="grid-2">
+          <div class="field">
+            <label for="coverBookInput">File sách (PDF, EPUB, DOCX) <span class="muted">(Bắt buộc *)</span></label>
+            <input id="coverBookInput" type="file" accept=".pdf,.epub,.docx" />
+            <div class="muted cover-note">File <code>.txt</code> không nhúng được ảnh; với <code>.doc</code> /
+              <code>.prc</code> / <code>.mobi</code> hãy chuyển sang <code>.docx</code>, <code>.epub</code> hoặc
+              <code>.pdf</code> trước.</div>
+          </div>
+
+          <div class="field">
+            <label for="coverImageInput">Ảnh bìa mới (PNG, JPG, JPEG, WEBP) <span class="muted">(Bắt buộc
+                *)</span></label>
+            <input id="coverImageInput" type="file" accept=".png,.jpg,.jpeg,.webp" />
+            <div class="muted cover-note">Ảnh <code>.webp</code> sẽ tự động chuyển sang <code>.png</code> để tương thích
+              mọi trình đọc PDF/EPUB/Word.</div>
+          </div>
+        </div>
+
+        <div id="coverPdfFitField" class="field hidden">
+          <label for="coverPdfFitSelect">Cách căn chỉnh bìa cho file PDF</label>
+          <select id="coverPdfFitSelect">
+            <option value="match_image">Khớp đúng tỷ lệ ảnh bìa (khuyên dùng — không viền trắng, không cắt ảnh)</option>
+            <option value="fit_page">Vừa gọn trong khổ Trang 1 (giữ nguyên khổ trang cũ, không cắt ảnh)</option>
+            <option value="fill_page">Lấp đầy khổ Trang 1 (tự cắt giữa cho vừa tỷ lệ, không méo ảnh)</option>
+          </select>
+        </div>
+
+        <div id="coverErrorBox" class="error-box hidden"></div>
+        <div id="coverStatusBox" class="cover-status muted"></div>
+
+        <div class="cover-preview-grid">
+          <div class="cover-preview-card">
+            <div class="row-between cover-preview-header">
+              <strong>Bìa mới (sẽ đặt làm Trang 1)</strong>
+              <span id="coverNewMeta" class="muted"></span>
+            </div>
+            <div id="coverNewFrame" class="cover-preview-frame is-empty">
+              <span class="muted">Chưa chọn ảnh bìa</span>
+            </div>
+          </div>
+
+          <div class="cover-preview-card">
+            <div class="row-between cover-preview-header">
+              <strong id="coverExistingTitle">Trang đầu / Bìa hiện tại</strong>
+              <span id="coverExistingMeta" class="muted"></span>
+            </div>
+            <div id="coverExistingFrame" class="cover-preview-frame is-empty">
+              <span class="muted">Chưa chọn file sách</span>
+            </div>
+            <div id="coverStackBadge" class="cover-stack-badge hidden"></div>
+          </div>
+        </div>
+
+        <div class="actions cover-actions">
+          <button id="applyCoverBtn" type="button" class="btn btn-primary" disabled>Thêm bìa &amp; Tải về</button>
+          <button id="coverClearBtn" type="button" class="btn btn-secondary">Xóa lựa chọn</button>
+        </div>
+      </section>
+    </div>
   </main>
 
-  <script src="/static/app.js?v=29"></script>
+  <script src="/static/app.js?v=30"></script>
 </body>
 
 </html>

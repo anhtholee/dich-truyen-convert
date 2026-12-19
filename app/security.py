@@ -19,6 +19,11 @@ MAX_ZIP_UNCOMPRESSED_BYTES: Final[int] = 300 * 1024 * 1024
 MAX_ZIP_COMPRESSION_RATIO: Final[float] = 100.0
 MIN_RATIO_CHECK_UNCOMPRESSED: Final[int] = 20 * 1024 * 1024
 
+COVER_SUPPORTED_BOOK_EXTENSIONS: Final[frozenset[str]] = frozenset({".pdf", ".epub", ".docx"})
+COVER_SUPPORTED_IMAGE_EXTENSIONS: Final[frozenset[str]] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+MAX_COVER_IMAGE_BYTES: Final[int] = 20 * 1024 * 1024
+MAX_COVER_IMAGE_PIXELS: Final[int] = 80_000_000
+
 _CONTROL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _RESERVED_XML_TAG_RE: Final[re.Pattern[str]] = re.compile(
     r"<(/?(?:TITLE|TRANSLATION|FOOTNOTES|GLOSSARY_JSON|BOOK_TITLE|AUTHOR))\b([^>]*)>",
@@ -186,6 +191,69 @@ def validate_file_signature_and_safety(content: bytes, ext: str) -> None:
         return
 
     raise HTTPException(status_code=400, detail=f"Định dạng '{ext}' chưa được hỗ trợ.")
+
+
+def validate_image_signature_and_safety(content: bytes, ext: str) -> tuple[str, int, int]:
+    """Validate magic bytes and raster integrity for cover images, blocking bombs and executables."""
+    if not content:
+        raise HTTPException(status_code=400, detail="File ảnh bìa bị rỗng.")
+    if any(content.startswith(sig) for sig in _EXEC_MAGIC_PREFIXES):
+        raise HTTPException(status_code=400, detail="Từ chối file thực thi/nhị phân giả mạo ảnh.")
+
+    ext_lc = (ext or "").strip().lower()
+    if ext_lc not in COVER_SUPPORTED_IMAGE_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Định dạng ảnh '{ext_lc}' chưa được hỗ trợ. Hỗ trợ: PNG, JPG, JPEG, WEBP.",
+        )
+
+    if ext_lc == ".png":
+        if not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise HTTPException(status_code=400, detail="File .png không hợp lệ (sai chữ ký PNG).")
+        canonical_fmt = "png"
+    elif ext_lc in {".jpg", ".jpeg"}:
+        if not content.startswith(b"\xff\xd8\xff"):
+            raise HTTPException(status_code=400, detail=f"File {ext_lc} không hợp lệ (sai chữ ký JPEG).")
+        canonical_fmt = "jpeg"
+    elif ext_lc == ".webp":
+        if len(content) < 12 or content[:4] != b"RIFF" or content[8:12] != b"WEBP":
+            raise HTTPException(status_code=400, detail="File .webp không hợp lệ (sai chữ ký WEBP).")
+        canonical_fmt = "webp"
+    else:
+        raise HTTPException(status_code=400, detail=f"Định dạng ảnh '{ext_lc}' chưa được hỗ trợ.")
+
+    try:
+        if canonical_fmt == "webp":
+            try:
+                from PIL import Image  # type: ignore
+                import io
+
+                with Image.open(io.BytesIO(content)) as img:
+                    width, height = img.size
+            except ImportError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Backend chưa cài Pillow để giải mã ảnh .webp trực tiếp. Vui lòng dùng trình duyệt (tự chuyển .webp → .png) hoặc chọn ảnh .png/.jpg.",
+                ) from exc
+        else:
+            import pymupdf
+
+            pm = pymupdf.Pixmap(content)
+            width = int(pm.width)
+            height = int(pm.height)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Không thể giải mã file ảnh bìa (file bị hỏng).") from exc
+
+    if width < 1 or height < 1:
+        raise HTTPException(status_code=400, detail="Kích thước ảnh bìa không hợp lệ.")
+    if width * height > MAX_COVER_IMAGE_PIXELS:
+        raise HTTPException(
+            status_code=400,
+            detail="Độ phân giải ảnh bìa quá lớn (vượt giới hạn an toàn 80 MP).",
+        )
+    return canonical_fmt, width, height
 
 
 def sanitize_text_for_llm(text: str, *, escape_xml_delimiters: bool = True) -> str:
