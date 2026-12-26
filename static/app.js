@@ -626,10 +626,14 @@
     activeTotalUnits = job.total_units;
     activeHasChapters = job.has_chapters;
     const completedIndices =
-      (data.audit && Array.isArray(data.audit.completed_unit_indices)
+      data.audit && Array.isArray(data.audit.completed_unit_indices)
         ? data.audit.completed_unit_indices
-        : (data.chapters || []).filter((c) => c.status === "completed").map((c) => c.unit_index));
-    activeCompletedUnits = new Set(completedIndices.map((n) => Number(n)));
+        : Array.isArray(data.chapters) && data.chapters.length > 0
+          ? data.chapters.filter((c) => c.status === "completed").map((c) => c.unit_index)
+          : null;
+    if (completedIndices !== null) {
+      activeCompletedUnits = new Set(completedIndices.map((n) => Number(n)));
+    }
 
     if (els.bookTitle && job.title) {
       els.bookTitle.textContent = job.title + (job.author ? ` — ${job.author}` : "");
@@ -711,12 +715,14 @@
       clearErrorBox();
     }
 
-    const gaps = (data.audit && data.audit.missing_in_between) || [];
-    if (gaps.length > 0 && els.gapNotice) {
-      els.gapNotice.textContent = `Phát hiện ${gaps.length} mục bị thiếu hoặc dịch chưa đạt ở giữa (mục ${formatGapSummary(gaps)}). Khi chạy tiếp, hệ thống sẽ tự động dịch bù các mục này trước.`;
-      els.gapNotice.classList.remove("hidden");
-    } else {
-      clearGapNotice();
+    if (data.audit) {
+      const gaps = data.audit.missing_in_between || [];
+      if (gaps.length > 0 && els.gapNotice) {
+        els.gapNotice.textContent = `Phát hiện ${gaps.length} mục bị thiếu hoặc dịch chưa đạt ở giữa (mục ${formatGapSummary(gaps)}). Khi chạy tiếp, hệ thống sẽ tự động dịch bù các mục này trước.`;
+        els.gapNotice.classList.remove("hidden");
+      } else {
+        clearGapNotice();
+      }
     }
 
     const isPausing = running && (job.status_message || "").startsWith("Đang tạm dừng");
@@ -773,21 +779,35 @@
       }
     }
 
-    if (!running && pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
+    if (!running) {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
       loadHistory();
     }
   }
 
-  async function pollJob() {
-    if (!activeJobId) return;
+  let pollInFlight = false;
+  let pollGeneration = 0;
+
+  function scheduleNextPoll(gen) {
+    if (gen !== pollGeneration || !activeJobId || !activeJobRunning) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    const delayMs = document.hidden ? 5000 : 1500;
+    pollTimer = setTimeout(() => pollJob(gen), delayMs);
+  }
+
+  async function pollJob(expectedGen = pollGeneration) {
+    if (!activeJobId || pollInFlight) return;
+    pollInFlight = true;
     try {
       const fetchOpts =
         typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
           ? { signal: AbortSignal.timeout(8000) }
           : {};
-      const res = await fetch(`/api/jobs/${activeJobId}`, fetchOpts);
+      const compactSuffix = activeJobRunning ? "?compact=1" : "";
+      const res = await fetch(`/api/jobs/${activeJobId}${compactSuffix}`, fetchOpts);
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -801,14 +821,22 @@
         els.statusMessage.textContent = msg;
         appendActivity(msg);
       }
+    } finally {
+      pollInFlight = false;
+      if (expectedGen === pollGeneration && activeJobRunning) {
+        scheduleNextPoll(expectedGen);
+      }
     }
   }
 
   function startPolling() {
     consecutivePollFailures = 0;
-    if (pollTimer) clearInterval(pollTimer);
-    pollJob();
-    pollTimer = setInterval(pollJob, 1500);
+    pollGeneration += 1;
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    pollJob(pollGeneration);
   }
 
   async function startTranslation(overrideTargetUnits = null) {

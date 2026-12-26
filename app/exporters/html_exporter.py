@@ -80,6 +80,7 @@ def export_html(job: dict[str, Any], chapters: list[dict[str, Any]]) -> bytes:
 <html lang="vi">
 <head>
   <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{title}</title>
   <style>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -37,6 +38,7 @@ from app.schemas import (
 )
 from app.security import (
     MAX_TEXT_RAW_CHARS,
+    redact_sensitive_error,
     sanitize_filename,
     sanitize_text_for_llm,
     validate_file_signature_and_safety,
@@ -126,7 +128,7 @@ def resolve_notes_arg(notes: Optional[str], notes_file: Optional[str]) -> Option
         try:
             raw = nf.read_text(encoding="utf-8-sig")
         except Exception as exc:
-            raise CliError(f"Không thể đọc file ghi chú '{nf}': {exc}", exit_code=2) from exc
+            raise CliError(f"Không thể đọc file ghi chú '{nf}': {redact_sensitive_error(str(exc))}", exit_code=2) from exc
         try:
             return validate_custom_notes_value(raw) or ""
         except HTTPException as exc:
@@ -161,7 +163,7 @@ def _validate_and_read_local_file(file_path: Path) -> tuple[str, str, bytes]:
     try:
         content = resolved.read_bytes()
     except OSError as exc:
-        raise CliError(f"Không thể đọc file '{resolved}': {exc}", exit_code=2) from exc
+        raise CliError(f"Không thể đọc file '{resolved}': {redact_sensitive_error(str(exc))}", exit_code=2) from exc
 
     try:
         validate_file_signature_and_safety(content, ext)
@@ -240,7 +242,7 @@ def _parse_and_split_local_file(file_path: Path, original_name: str):
     except CliError:
         raise
     except Exception as exc:
-        raise CliError(f"Không thể đọc file: {exc}", exit_code=2) from exc
+        raise CliError(f"Không thể đọc file: {redact_sensitive_error(str(exc))}", exit_code=2) from exc
 
     if not split_res.chapters:
         raise CliError("File không có nội dung để dịch.", exit_code=2)
@@ -676,8 +678,13 @@ def load_cli_prefs(path: Path = CLI_PREFS_PATH) -> dict[str, Any]:
 
 
 def save_cli_prefs(prefs: dict[str, Any], path: Path = CLI_PREFS_PATH) -> None:
-    """Persist CLI chat preferences atomically as UTF-8 JSON."""
+    """Persist CLI chat preferences atomically as UTF-8 JSON with owner-only permissions on POSIX."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f"{path.suffix}.tmp")
     tmp.write_text(json.dumps(prefs, ensure_ascii=False, indent=2), encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
     tmp.replace(path)

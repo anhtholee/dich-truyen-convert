@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from pathlib import Path
@@ -147,95 +148,99 @@ async def inspect_file(file: UploadFile = File(...)):
         )
 
     content = await read_upload_with_limit(file, get_max_upload_bytes())
-    validate_file_signature_and_safety(content, ext)
+    await asyncio.to_thread(validate_file_signature_and_safety, content, ext)
 
     job_id = uuid.uuid4().hex[:12]
     saved_path = UPLOAD_DIR / f"{job_id}{ext}"
-    saved_path.write_bytes(content)
 
-    # 1. Exact raw-byte checksum match
-    file_checksum = hashlib.sha256(content).hexdigest()
-    existing_job = main_mod.storage.find_job_by_checksum(file_checksum)
-    if existing_job:
-        saved_path.unlink(missing_ok=True)
-        return _build_resume_response(main_mod, existing_job)
+    def _process_inspect() -> dict:
+        saved_path.write_bytes(content)
 
-    try:
-        parsed = parse_novel_file(saved_path, original_filename=original_name)
-        if not parsed.full_text.strip() and not parsed.toc_chapters:
-            raise HTTPException(status_code=400, detail="Không trích xuất được nội dung văn bản từ file này.")
-        lang_samples = (
-            (ch.content for ch in parsed.toc_chapters)
-            if parsed.toc_chapters
-            else [parsed.full_text]
+        # 1. Exact raw-byte checksum match
+        file_checksum = hashlib.sha256(content).hexdigest()
+        existing_job = main_mod.storage.find_job_by_checksum(file_checksum)
+        if existing_job:
+            saved_path.unlink(missing_ok=True)
+            return _build_resume_response(main_mod, existing_job)
+
+        try:
+            parsed = parse_novel_file(saved_path, original_filename=original_name)
+            if not parsed.full_text.strip() and not parsed.toc_chapters:
+                raise HTTPException(status_code=400, detail="Không trích xuất được nội dung văn bản từ file này.")
+            lang_samples = (
+                (ch.content for ch in parsed.toc_chapters)
+                if parsed.toc_chapters
+                else [parsed.full_text]
+            )
+            detected_lang = detect_source_language(lang_samples)
+            split_res = split_novel(parsed, max_chunk_chars=get_max_chunk_chars(detected_lang))
+        except HTTPException:
+            saved_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            saved_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=f"Không thể đọc file: {redact_sensitive_error(str(exc))}") from exc
+
+        if not split_res.chapters:
+            saved_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="File không có nội dung để dịch.")
+
+        # 2. Content-fingerprint fallback (matches re-packed EPUBs/DOCX or legacy jobs without content_checksum)
+        content_checksum = compute_content_checksum((ch.title, ch.content) for ch in split_res.chapters)
+        parsed_word_count, _ = count_words_and_tokens(
+            s for ch in split_res.chapters for s in (ch.title, ch.content)
         )
-        detected_lang = detect_source_language(lang_samples)
-        split_res = split_novel(parsed, max_chunk_chars=get_max_chunk_chars(detected_lang))
-    except HTTPException:
-        saved_path.unlink(missing_ok=True)
-        raise
-    except Exception as exc:
-        saved_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail=f"Không thể đọc file: {redact_sensitive_error(str(exc))}") from exc
+        content_match = main_mod.storage.find_job_by_content(
+            content_checksum,
+            original_title=parsed.title,
+            total_units=len(split_res.chapters),
+            word_count=parsed_word_count,
+        )
+        if content_match:
+            saved_path.unlink(missing_ok=True)
+            return _build_resume_response(
+                main_mod,
+                content_match,
+                file_checksum=file_checksum,
+                content_checksum=content_checksum,
+            )
 
-    if not split_res.chapters:
-        saved_path.unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail="File không có nội dung để dịch.")
-
-    # 2. Content-fingerprint fallback (matches re-packed EPUBs/DOCX or legacy jobs without content_checksum)
-    content_checksum = compute_content_checksum((ch.title, ch.content) for ch in split_res.chapters)
-    parsed_word_count, _ = count_words_and_tokens(
-        s for ch in split_res.chapters for s in (ch.title, ch.content)
-    )
-    content_match = main_mod.storage.find_job_by_content(
-        content_checksum,
-        original_title=parsed.title,
-        total_units=len(split_res.chapters),
-        word_count=parsed_word_count,
-    )
-    if content_match:
-        saved_path.unlink(missing_ok=True)
-        return _build_resume_response(
-            main_mod,
-            content_match,
+        main_mod.storage.create_job(
+            job_id=job_id,
+            filename=original_name,
+            parsed=parsed,
+            split_result=split_res,
+            target_units=len(split_res.chapters),
+            provider=DEFAULT_PROVIDER,
+            model=DEFAULT_MODEL,
+            base_url=DEFAULT_BASE_URL,
+            genre="auto",
+            include_footnotes=True,
             file_checksum=file_checksum,
             content_checksum=content_checksum,
+            source_lang=detected_lang,
         )
+        saved_path.unlink(missing_ok=True)
+        created_job = main_mod.storage.get_job(job_id) or {}
 
-    main_mod.storage.create_job(
-        job_id=job_id,
-        filename=original_name,
-        parsed=parsed,
-        split_result=split_res,
-        target_units=len(split_res.chapters),
-        provider=DEFAULT_PROVIDER,
-        model=DEFAULT_MODEL,
-        base_url=DEFAULT_BASE_URL,
-        genre="auto",
-        include_footnotes=True,
-        file_checksum=file_checksum,
-        content_checksum=content_checksum,
-        source_lang=detected_lang,
-    )
-    saved_path.unlink(missing_ok=True)
-    created_job = main_mod.storage.get_job(job_id) or {}
+        return {
+            "job_id": job_id,
+            "filename": original_name,
+            "title": parsed.title,
+            "author": parsed.author,
+            "source_format": parsed.source_format,
+            "source_lang": detected_lang,
+            "split_mode": split_res.split_mode,
+            "has_chapters": split_res.has_chapters,
+            "total_units": len(split_res.chapters),
+            "word_count": created_job.get("word_count", 0),
+            "approx_token_count": created_job.get("approx_token_count", 0),
+            "sample_titles": [ch.title for ch in split_res.chapters[:5]],
+            "resumed": False,
+            "completed_units": 0,
+        }
 
-    return {
-        "job_id": job_id,
-        "filename": original_name,
-        "title": parsed.title,
-        "author": parsed.author,
-        "source_format": parsed.source_format,
-        "source_lang": detected_lang,
-        "split_mode": split_res.split_mode,
-        "has_chapters": split_res.has_chapters,
-        "total_units": len(split_res.chapters),
-        "word_count": created_job.get("word_count", 0),
-        "approx_token_count": created_job.get("approx_token_count", 0),
-        "sample_titles": [ch.title for ch in split_res.chapters[:5]],
-        "resumed": False,
-        "completed_units": 0,
-    }
+    return await asyncio.to_thread(_process_inspect)
 
 
 @router.post("/api/jobs/{job_id}/start")
@@ -374,7 +379,7 @@ def reset_job(job_id: str):
 
 
 @router.get("/api/jobs/{job_id}")
-def get_job_status(job_id: str):
+def get_job_status(job_id: str, compact: int = Query(0)):
     import app.main as main_mod
 
     validate_job_id(job_id)
@@ -384,12 +389,22 @@ def get_job_status(job_id: str):
     is_running = main_mod.worker_manager.is_running(job_id)
     live_speed = main_mod.worker_manager.get_live_speed(job_id) if is_running else None
     tokens_per_sec = live_speed if live_speed is not None else job.get("last_tokens_per_sec")
+    if compact and is_running:
+        return {
+            "job": sanitize_public_job(job),
+            "chapters": [],
+            "is_running": True,
+            "tokens_per_sec": tokens_per_sec,
+            "audit": None,
+            "compact": True,
+        }
     return {
         "job": sanitize_public_job(job),
         "chapters": main_mod.storage.get_chapter_summaries(job_id),
         "is_running": is_running,
         "tokens_per_sec": tokens_per_sec,
         "audit": main_mod.storage.audit_chapters(job_id),
+        "compact": False,
     }
 
 

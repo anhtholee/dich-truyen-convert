@@ -149,7 +149,6 @@ def _extract_ncx_chapters(ncx_path: Path, html_text: str) -> list[RawChapter]:
         return []
 
     # Check if src uses filepos anchors or HTML id anchors
-    soup = BeautifulSoup(html_text, "lxml")
     raw_lower = html_text
 
     anchors: list[tuple[str, int]] = []
@@ -174,8 +173,6 @@ def _extract_ncx_chapters(ncx_path: Path, html_text: str) -> list[RawChapter]:
             anchors.append((title, idx))
 
     if len(anchors) < 2:
-        # Also try soup text extraction if anchors failed
-        _ = soup
         return []
 
     chapters: list[RawChapter] = []
@@ -202,6 +199,12 @@ def parse_prc(file_path: Path, title_hint: str) -> ParsedDocument:
         temp_dir, filepath = mobi.extract(str(file_path))
         extracted_path = Path(filepath)
         temp_root = Path(temp_dir)
+
+        total_extracted = sum(
+            p.stat().st_size for p in temp_root.rglob("*") if p.is_file()
+        )
+        if total_extracted > MAX_PALMDOC_TOTAL_BYTES:
+            raise ValueError("Tổng dữ liệu giải nén PRC vượt giới hạn an toàn.")
 
         if extracted_path.suffix.lower() in {".html", ".htm", ".xhtml"}:
             html_content = decode_bytes(extracted_path.read_bytes())

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from urllib.parse import quote
 
@@ -21,6 +22,7 @@ from app.security import (
 )
 
 router = APIRouter()
+_COVER_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def _validate_book_extension(filename: str) -> tuple[str, str]:
@@ -52,9 +54,9 @@ def _validate_image_extension(filename: str) -> str:
 async def inspect_cover_endpoint(file: UploadFile = File(...)):
     original_name, ext = _validate_book_extension(file.filename or "")
     content = await read_upload_with_limit(file, get_max_upload_bytes())
-    validate_file_signature_and_safety(content, ext)
+    await asyncio.to_thread(validate_file_signature_and_safety, content, ext)
     try:
-        info = inspect_book_cover(content, ext, original_name)
+        info = await asyncio.to_thread(inspect_book_cover, content, ext, original_name)
     except HTTPException:
         raise
     except Exception as exc:
@@ -80,29 +82,38 @@ async def apply_cover_endpoint(
             detail=f"Chế độ căn chỉnh PDF '{clean_fit}' không hợp lệ.",
         )
 
-    book_bytes = await read_upload_with_limit(file, get_max_upload_bytes())
-    validate_file_signature_and_safety(book_bytes, book_ext)
-
-    image_bytes = await read_upload_with_limit(cover, MAX_COVER_IMAGE_BYTES)
-    canonical_fmt, _w, _h = validate_image_signature_and_safety(image_bytes, img_ext)
-
-    try:
-        out_bytes, mime_type = add_cover_to_book(
-            book_bytes,
-            book_ext,
-            image_bytes,
-            canonical_fmt,
-            pdf_fit=clean_fit,
-        )
-    except HTTPException:
-        raise
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
+    if _COVER_SEMAPHORE.locked():
         raise HTTPException(
-            status_code=400,
-            detail=f"Không thể thêm bìa sách: {redact_sensitive_error(str(exc))}",
-        ) from exc
+            status_code=429,
+            detail="Hệ thống đang xử lý nhiều yêu cầu thêm bìa. Vui lòng thử lại sau giây lát.",
+        )
+    async with _COVER_SEMAPHORE:
+        book_bytes = await read_upload_with_limit(file, get_max_upload_bytes())
+        await asyncio.to_thread(validate_file_signature_and_safety, book_bytes, book_ext)
+
+        image_bytes = await read_upload_with_limit(cover, MAX_COVER_IMAGE_BYTES)
+        canonical_fmt, _w, _h = await asyncio.to_thread(
+            validate_image_signature_and_safety, image_bytes, img_ext
+        )
+
+        try:
+            out_bytes, mime_type = await asyncio.to_thread(
+                add_cover_to_book,
+                book_bytes,
+                book_ext,
+                image_bytes,
+                canonical_fmt,
+                pdf_fit=clean_fit,
+            )
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Không thể thêm bìa sách: {redact_sensitive_error(str(exc))}",
+            ) from exc
 
     stem = Path(original_name).stem or "sach"
     out_filename = safe_filename(f"{stem}_bia", book_ext.lstrip("."))

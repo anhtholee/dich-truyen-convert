@@ -391,7 +391,7 @@ def _cmd_translate(args: argparse.Namespace) -> int:
                 tokens_per_sec=speed,
                 message=cur.get("status_message") or "Đang dịch...",
             )
-            time.sleep(0.25)
+            time.sleep(0.4)
 
         worker_manager.wait_job(job_id, timeout=5.0)
     except KeyboardInterrupt:

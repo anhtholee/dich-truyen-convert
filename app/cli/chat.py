@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import queue
 import shutil
 import subprocess
@@ -424,23 +423,24 @@ def copy_to_clipboard(text: str) -> tuple[bool, str]:
                     ["clip"],
                     input=text.encode("utf-16le"),
                     check=True,
+                    timeout=5,
                 )
                 return True, "Đã sao chép bản dịch vào clipboard."
             except Exception as exc:
-                return False, f"Không thể sao chép vào clipboard: {exc}"
+                return False, f"Không thể sao chép vào clipboard: {redact_sensitive_error(str(exc))}"
     if sys.platform == "darwin" and shutil.which("pbcopy"):
         try:
-            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True)
+            subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=5)
             return True, "Đã sao chép bản dịch vào clipboard."
         except Exception as exc:
-            return False, f"Không thể sao chép vào clipboard: {exc}"
+            return False, f"Không thể sao chép vào clipboard: {redact_sensitive_error(str(exc))}"
     for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
         if shutil.which(cmd[0]):
             try:
-                subprocess.run(cmd, input=text.encode("utf-8"), check=True)
+                subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=5)
                 return True, "Đã sao chép bản dịch vào clipboard."
             except Exception as exc:
-                return False, f"Không thể sao chép vào clipboard: {exc}"
+                return False, f"Không thể sao chép vào clipboard: {redact_sensitive_error(str(exc))}"
     return False, "Không tìm thấy công cụ clipboard trên hệ thống. Dùng `/save <file>` để lưu."
 
 
@@ -457,7 +457,7 @@ def print_chat_help() -> None:
         "  /settings [edit]         Xem cấu hình hiện tại (hoặc mở lại menu cấu hình)\n"
         "  /menu                    Mở lại menu cấu hình\n"
         "  /copy                    Sao chép bản dịch gần nhất vào clipboard\n"
-        "  /save <đường_dẫn>        Lưu bản dịch gần nhất ra file UTF-8\n"
+        "  /save [-f] <đường_dẫn>   Lưu bản dịch gần nhất ra file UTF-8 (-f để ghi đè)\n"
         "  /clear                   Xóa màn hình terminal\n"
         "  /help                    Hiện hướng dẫn này\n"
         "  /exit | /quit            Thoát\n"
@@ -488,7 +488,16 @@ def handle_slash_command(
         return True
 
     if cmd == "/clear":
-        os.system("cls" if os.name == "nt" else "clear")
+        if _is_interactive_tty() and _has_prompt_toolkit():
+            try:
+                from prompt_toolkit.shortcuts import clear as ptk_clear
+
+                ptk_clear()
+                return True
+            except Exception:
+                pass
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
         return True
 
     if cmd == "/menu" or (cmd == "/settings" and arg.lower() == "edit"):
@@ -645,12 +654,28 @@ def handle_slash_command(
         if not arg:
             print("Lỗi: Vui lòng chỉ định đường dẫn file, VD: `/save ban_dich.txt`.")
             return True
-        out_path = Path(arg.strip('"').strip("'")).expanduser()
+        force_overwrite = False
+        path_arg = arg
+        if path_arg.startswith(("-f ", "--force ")):
+            force_overwrite = True
+            path_arg = path_arg.split(None, 1)[1].strip()
+        if not path_arg:
+            print("Lỗi: Vui lòng chỉ định đường dẫn file, VD: `/save -f ban_dich.txt`.")
+            return True
+        out_path = Path(path_arg.strip('"').strip("'")).expanduser()
+        if out_path.exists() and not force_overwrite:
+            confirm = _prompt_single_line(
+                f"File '{out_path}' đã tồn tại. Ghi đè? [y/N]: ",
+                input_fn=input_fn,
+            )
+            if not confirm or confirm.strip().lower() not in {"y", "yes"}:
+                print("Đã hủy lưu file.")
+                return True
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(last_text, encoding="utf-8")
         except OSError as exc:
-            print(f"Lỗi: Không thể lưu file '{out_path}': {exc}")
+            print(f"Lỗi: Không thể lưu file '{out_path}': {redact_sensitive_error(str(exc))}")
             return True
         print(f"✓ Đã lưu bản dịch ra: {out_path}")
         return True

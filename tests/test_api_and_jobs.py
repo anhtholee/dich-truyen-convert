@@ -138,6 +138,10 @@ class ApiAndJobLifecycleTests(unittest.TestCase):
                 st = wait_for_job_done(client, job_id, max_polls=30, interval=0.05)
                 self.assertEqual(st["job"]["status"], "failed")
                 self.assertIn("402 RESOURCE_EXHAUSTED", st["job"]["error_message"])
+                r_compact = client.get(f"/api/jobs/{job_id}?compact=1")
+                self.assertEqual(r_compact.status_code, 200)
+                self.assertIn("compact", r_compact.json())
+                self.assertFalse(r_compact.json()["compact"])
 
             # Reloading the same file resumes the existing job by checksum
             r_reins = client.post(

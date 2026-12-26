@@ -76,9 +76,17 @@ def parse_epub(file_path: Path, title_hint: str) -> ParsedDocument:
     spine_items: list[tuple[str, str, str]] = []  # (basename_lower, full_name, raw_html)
     doc_by_name: dict[str, str] = {}
     doc_by_basename: dict[str, str] = {}
+    text_by_basename: dict[str, str] = {}
 
     spine_ids = [item_id for item_id, _ in (book.spine or [])]
     seen_ids: set[str] = set()
+
+    def _get_doc_text(base_key: str, raw_html: str) -> str:
+        cached = text_by_basename.get(base_key)
+        if cached is None:
+            cached = html_to_text(raw_html)
+            text_by_basename[base_key] = cached
+        return cached
 
     def _add_item(item):
         if item is None or item.get_type() != ebooklib.ITEM_DOCUMENT:
@@ -98,7 +106,7 @@ def parse_epub(file_path: Path, title_hint: str) -> ParsedDocument:
         if item.get_id() not in seen_ids:
             _add_item(item)
 
-    full_parts = [html_to_text(raw_html) for _, _, raw_html in spine_items]
+    full_parts = [_get_doc_text(base, raw_html) for base, _, raw_html in spine_items]
     full_text = normalize_text("\n\n".join(p for p in full_parts if p))
 
     # Extract TOC chapters
@@ -138,10 +146,10 @@ def parse_epub(file_path: Path, title_hint: str) -> ParsedDocument:
                 start_idx = spine_order.get(base, -1)
                 end_idx = spine_order.get(next_base, len(spine_items)) if next_base else len(spine_items)
                 if start_idx != -1 and end_idx > start_idx + 1 and not next_frag:
-                    chunk_texts = [html_to_text(spine_items[k][2]) for k in range(start_idx, end_idx)]
+                    chunk_texts = [_get_doc_text(spine_items[k][0], spine_items[k][2]) for k in range(start_idx, end_idx)]
                     body = normalize_text("\n\n".join(t for t in chunk_texts if t))
                 else:
-                    body = html_to_text(html_content)
+                    body = _get_doc_text(base, html_content)
 
             if is_likely_toc_only(ch_title, body):
                 continue

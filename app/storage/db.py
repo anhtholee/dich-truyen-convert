@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from app.config import DB_PATH
 from app.models import ParsedDocument, SplitResult
@@ -20,13 +21,21 @@ class JobStorage(JobAuditMixin):
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=15000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -115,6 +124,14 @@ class JobStorage(JobAuditMixin):
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
                 except Exception:
                     pass  # column already exists
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_jobs_file_checksum ON jobs(file_checksum);
+                CREATE INDEX IF NOT EXISTS idx_jobs_content_checksum ON jobs(content_checksum);
+                CREATE INDEX IF NOT EXISTS idx_jobs_history_created ON jobs(hidden_in_history, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_chapters_job_status ON chapters(job_id, status);
+                """
+            )
 
     def create_job(
         self,

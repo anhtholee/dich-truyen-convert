@@ -111,6 +111,37 @@ def _call_openai_compatible(
     if clean_base:
         kwargs["base_url"] = clean_base
     client = OpenAI(**kwargs)
+    try:
+        return _execute_openai_chat(
+            client=client,
+            clean_base=clean_base,
+            model=model,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            sampling_options=sampling_options,
+            stop_event=stop_event,
+            on_token=on_token,
+        )
+    finally:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+def _execute_openai_chat(
+    *,
+    client: Any,
+    clean_base: str,
+    model: str,
+    system_prompt: Optional[str],
+    user_prompt: str,
+    sampling_options: Optional[dict[str, Any]] = None,
+    stop_event: Optional[threading.Event] = None,
+    on_token: Optional[Callable[[str], None]] = None,
+) -> str:
 
     messages: list[dict[str, str]] = []
     if system_prompt and system_prompt.strip():

@@ -297,3 +297,63 @@ class SecurityAndValidationTests(unittest.TestCase):
         self.assertNotIn("</TRANSLATION>", sanitized_prompt.user_prompt)
         self.assertNotIn("<GLOSSARY_JSON>", sanitized_prompt.user_prompt)
         self.assertIn("＜/TRANSLATION＞", sanitized_prompt.user_prompt)
+
+    def test_dns_rebinding_csrf_and_zip_xml_entity_guards(self):
+        import zipfile
+
+        local_client = TestClient(app, client=("127.0.0.1", 12345))
+
+        with patch.dict(os.environ, {"APP_ACCESS_TOKEN": "", "ALLOW_REMOTE_HOSTS": "false"}):
+            # DNS rebinding Host header rejected on loopback
+            r_rebind = local_client.get("/api/defaults", headers={"Host": "evil.example.com:8000"})
+            self.assertEqual(r_rebind.status_code, 403)
+            self.assertIn("Host", r_rebind.json()["detail"])
+
+            # Valid loopback Host allowed
+            self.assertEqual(
+                local_client.get("/api/defaults", headers={"Host": "127.0.0.1:8000"}).status_code,
+                200,
+            )
+
+            # Cross-site Sec-Fetch-Site rejected on POST
+            r_sfs = local_client.post(
+                "/api/jobs/clear-history",
+                headers={"Host": "127.0.0.1:8000", "Sec-Fetch-Site": "cross-site"},
+            )
+            self.assertEqual(r_sfs.status_code, 403)
+
+            # Mismatched Origin rejected on POST
+            r_origin = local_client.post(
+                "/api/jobs/clear-history",
+                headers={"Host": "127.0.0.1:8000", "Origin": "https://evil.example.com"},
+            )
+            self.assertEqual(r_origin.status_code, 403)
+
+            # Null Origin rejected on POST
+            r_null = local_client.post(
+                "/api/jobs/clear-history",
+                headers={"Host": "127.0.0.1:8000", "Origin": "null"},
+            )
+            self.assertEqual(r_null.status_code, 403)
+
+            # Same-origin POST allowed
+            r_same = local_client.post(
+                "/api/jobs/clear-history",
+                headers={"Host": "127.0.0.1:8000", "Origin": "http://127.0.0.1:8000"},
+            )
+            self.assertEqual(r_same.status_code, 200)
+
+        # EPUB with <!ENTITY declaration rejected with 400
+        bad_epub = io.BytesIO()
+        with zipfile.ZipFile(bad_epub, "w") as zf:
+            zf.writestr("mimetype", b"application/epub+zip")
+            zf.writestr(
+                "META-INF/container.xml",
+                b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY xxe "boom">]><container/>',
+            )
+        r_xxe = local_client.post(
+            "/api/inspect",
+            files={"file": ("xxe.epub", io.BytesIO(bad_epub.getvalue()), "application/epub+zip")},
+        )
+        self.assertEqual(r_xxe.status_code, 400)
+        self.assertIn("ENTITY", r_xxe.json()["detail"])

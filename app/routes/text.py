@@ -26,6 +26,7 @@ from app.storage import count_words_and_tokens
 from app.translator import detect_source_language, translate_text
 
 router = APIRouter()
+_TEXT_STREAM_SEMAPHORE = threading.Semaphore(3)
 
 
 def _prepare_translate_text(payload: TranslateTextRequest) -> dict:
@@ -135,6 +136,11 @@ def translate_text_endpoint(payload: TranslateTextRequest):
 @router.post("/api/translate-text/stream")
 async def translate_text_stream_endpoint(payload: TranslateTextRequest, request: Request):
     prep = _prepare_translate_text(payload)
+    if not _TEXT_STREAM_SEMAPHORE.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail="Đang có quá nhiều lượt dịch văn bản đồng thời. Vui lòng chờ một lượt hoàn tất.",
+        )
     model_spec = prep["model_spec"]
 
     stop_event = threading.Event()
@@ -189,13 +195,18 @@ async def translate_text_stream_endpoint(payload: TranslateTextRequest, request:
             )
         finally:
             event_q.put(None)
+            _TEXT_STREAM_SEMAPHORE.release()
 
     worker_thread = threading.Thread(
         target=_run_stream,
         name="text-stream-translator",
         daemon=True,
     )
-    worker_thread.start()
+    try:
+        worker_thread.start()
+    except Exception:
+        _TEXT_STREAM_SEMAPHORE.release()
+        raise
 
     async def _ndjson_generator():
         try:

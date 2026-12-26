@@ -30,6 +30,9 @@ _RESERVED_XML_TAG_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _XML_UNSAFE_DECL_RE: Final[re.Pattern[bytes]] = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_ENTITY_DECL_RE: Final[re.Pattern[bytes]] = re.compile(rb"<!ENTITY\b", re.IGNORECASE)
+_ZIP_XML_CHECK_EXTS: Final[tuple[str, ...]] = (".xml", ".opf", ".ncx", ".rels")
+_MAX_ZIP_XML_CHECK_BYTES: Final[int] = 10 * 1024 * 1024
 _SECRET_API_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:AIza[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,})\b")
 _SECRET_BEARER_RE: Final[re.Pattern[str]] = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 _SECRET_QUERY_RE: Final[re.Pattern[str]] = re.compile(
@@ -138,6 +141,16 @@ def _inspect_zip_container(content: bytes, ext: str) -> None:
                         status_code=400,
                         detail=f"Tỷ lệ nén của file {ext} bất thường (nghi ngờ Zip bomb).",
                     )
+                if (
+                    norm_name.lower().endswith(_ZIP_XML_CHECK_EXTS)
+                    and uncomp_size <= _MAX_ZIP_XML_CHECK_BYTES
+                ):
+                    entry_bytes = zf.read(info)
+                    if _XML_ENTITY_DECL_RE.search(entry_bytes):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"File {ext} chứa khai báo XML ENTITY không an toàn ('{info.filename}').",
+                        )
                 names_lower.add(norm_name.lstrip("./").lower())
     except HTTPException:
         raise

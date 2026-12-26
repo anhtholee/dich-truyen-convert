@@ -104,7 +104,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(match_ids, ["gemma4_e4b", "gemma4_e4b_llamacpp"])
 
             # 3. Interactive chat `/setmodel gemma4:e4b` opens filtered menu for only those 2 backends
-            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            with tempfile.TemporaryDirectory() as tmp:
                 prefs_path = Path(tmp) / "cli_prefs.json"
                 settings = ChatSettings(model_preset="default")
                 seen_choices: list[str] = []
@@ -166,7 +166,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("gemma4_e4b", ids)
 
     def test_file_cli_inspect_translate_export_jobs_reset(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             db_path = root / "jobs.db"
             book_path = root / "truyen_test.txt"
@@ -280,7 +280,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(storage.get_job(job_id)["completed_units"], 0)
 
     def test_file_cli_validation_errors(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             db_path = root / "jobs.db"
             bad_ext = root / "malware.exe"
@@ -303,7 +303,7 @@ class CliTests(unittest.TestCase):
             self.assertIn("Không tìm thấy mô hình", err)
 
     def test_chat_slash_commands_and_prefs_persistence(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefs_path = root / "cli_prefs.json"
             save_path = root / "saved_translation.txt"
@@ -355,7 +355,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(loaded["custom_notes"], "隗辛 = Ngỗi Tân")
 
     def test_chat_loop_limit_streaming_and_startup_menu(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             prefs_path = root / "cli_prefs.json"
             save_cli_prefs(
@@ -431,6 +431,36 @@ class CliTests(unittest.TestCase):
         self.assertIn("Đang chờ mô hình Pass 2", raw)
         self.assertIn("\r", raw)
         self.assertTrue(raw.endswith("\r"))
+
+    def test_chat_save_overwrite_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_path = Path(tmp) / "cli_prefs.json"
+            out_path = Path(tmp) / "out.txt"
+            out_path.write_text("OLD", encoding="utf-8")
+            settings = ChatSettings(model_preset="default")
+            state = {"last_output": "NEW"}
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                # Reject overwrite when user answers 'n'
+                handle_slash_command(
+                    f"/save {out_path}",
+                    settings,
+                    state,
+                    prefs_path,
+                    input_fn=lambda _p: "n",
+                )
+                self.assertEqual(out_path.read_text(encoding="utf-8"), "OLD")
+
+                # Allow overwrite with -f
+                handle_slash_command(
+                    f"/save -f {out_path}",
+                    settings,
+                    state,
+                    prefs_path,
+                    input_fn=lambda _p: "n",
+                )
+                self.assertEqual(out_path.read_text(encoding="utf-8"), "NEW")
 
 
 if __name__ == "__main__":
