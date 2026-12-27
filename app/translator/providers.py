@@ -172,8 +172,8 @@ def _execute_openai_chat(
                         "Không kết nối được tới Ollama. Vui lòng khởi động Ollama trước khi dịch."
                     ) from exc
                 raise RuntimeError(
-                    "Không kết nối được tới máy chủ AI cục bộ (llama-server / OpenAI-compatible). "
-                    "Vui lòng khởi động llama-server trước khi dịch."
+                    "Không kết nối được tới máy chủ AI cục bộ (OpenAI-compatible). "
+                    "Vui lòng khởi động máy chủ AI trước khi dịch."
                 ) from exc
             if getattr(exc, "status_code", None) == 404 or "not found" in msg or " 404" in msg:
                 if is_ollama:

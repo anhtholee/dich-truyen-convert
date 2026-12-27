@@ -54,10 +54,8 @@ Copy `.env.example` to `.env` and fill in the settings you need (all API keys an
 | `OPENAI_API_KEY` | *(empty)* | OpenAI / OpenRouter / compatible API key (not needed for local Ollama) |
 | `GEMINI_THINKING_LEVEL` | `minimal` | Gemini thinking budget/level: `minimal`, `low`, `medium`, `high`, `xhigh` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Ollama endpoint (supports `/v1` or base URL; native `/api/chat` is derived automatically) |
-| `LLAMA_SERVER_BASE_URL` | `http://127.0.0.1:8080/v1` | `llama-server` (`llama.cpp`) OpenAI-compatible endpoint for `gemma4_e4b_llamacpp` |
 | `GEMMA4_E2B_MODEL` | `gemma4:e2b` | Model tag used by the Gemma 4 E2B Ollama preset |
 | `GEMMA4_E4B_MODEL` | `gemma4:e4b` | Model tag used by the Gemma 4 E4B Ollama preset |
-| `LLAMA_CPP_GEMMA4_E4B_MODEL` | `gemma-4-E4B-it` | Model identifier sent to `llama-server` for the `gemma4_e4b_llamacpp` preset |
 | `HUNYUAN_MODEL` | `demonbyron/HY-MT1.5-1.8B` | Model tag used by the Hunyuan MT 1.5 1.8B preset |
 | `OLLAMA_TIMEOUT_SECONDS` | `180` | Hard wall-clock timeout (seconds) per chunk; fails fast without timeout retry storms |
 | `OLLAMA_STALL_TIMEOUT_SECONDS` | `60` | Max idle wait (seconds) between streamed tokens |
@@ -432,7 +430,6 @@ All local Ollama models share a balanced, deterministic baseline out of the box 
     ```
   - **Verify GPU offload:** While translating (or right after running a model), run `ollama ps` and check the `PROCESSOR` column — it should show `100% GPU` (or split `GPU/CPU`) instead of `100% CPU`.
   - On Windows machines, running Ollama **natively on Windows** instead of inside WSL2 avoids VM memory/scheduling overhead.
-  - Want to run GGUF models directly with **`llama-server` (`llama.cpp` Vulkan/CPU)** instead? See [Section 4](#4-local-llamacpp-llama-server-guide--hướng-dẫn-llamacpp-local).
 
 #### 3. Per-Preset Custom Sampling (Optional, in `app/config.py`)
 If one specific preset in `get_model_presets()` needs different sampling options from your global `.env` settings, pass explicit keys in `"sampling_options"` for that preset (for example `{"temperature": 0.0, "repeat_penalty": 1.12}`) instead of `dict(ollama_sampling)`.
@@ -453,126 +450,3 @@ By default the app binds safely to local loopback (`http://127.0.0.1:8000`) and 
 | **Unsupported / disguised / oversized / malicious upload** | Returns **HTTP `413`** (over `MAX_UPLOAD_MB`) or **HTTP `400`** (magic-byte mismatch, executable header, Zip-slip, Zip-bomb, PalmDOC decompression bomb, or XML `DOCTYPE`/`ENTITY` rejection). | Upload a valid non-corrupted `.pdf`, `.epub`, `.prc`, `.mobi`, `.doc`, `.docx`, or `.txt` file under `MAX_UPLOAD_MB` (default `100` MB). |
 
 > **Privacy reminder on shared machines:** Text tab drafts are kept only in `sessionStorage` (cleared automatically when closing the browser tab). Uploaded book text and translation progress are stored in local SQLite (`data/jobs.db`): **Phiên dịch gần đây** (`×` or **Xóa tất cả**) is for viewing/navigation only and just hides list entries without affecting translated chapters (`hidden_in_history = 1`). When you reload the same file, exact translated chapters are shown; click **Xóa tiến độ** on the file summary card (or **Đặt lại tiến độ**) to permanently wipe the translated chapters from SQLite and reclaim space (`VACUUM`).
-
----
-
-## 4. Local `llama.cpp` (`llama-server`) Guide / Hướng dẫn `llama.cpp` Local
-
-`llama-server` serves GGUF models over an OpenAI-compatible API (`/v1/chat/completions`) and supports **Vulkan** acceleration on Intel Arc iGPUs, AMD GPUs, and NVIDIA GPUs with zero SDK installs. This app routes non-Ollama local URLs (such as `http://127.0.0.1:8080/v1`) directly to `/v1/chat/completions` with live streaming, `tok/s` tracking, and instant cancellation.
-
-### A. Install `llama.cpp` (`llama-server`)
-
-- **Windows (PowerShell — Vulkan build via `winget`):**
-  ```powershell
-  winget install --id ggml.llamacpp --exact
-  # Update later:
-  winget upgrade ggml.llamacpp
-  ```
-- **macOS (Homebrew — Metal GPU acceleration):**
-  ```bash
-  brew install llama.cpp
-  ```
-- **Linux:**
-  Download a prebuilt archive from [ggml-org/llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases) (Vulkan/CUDA/CPU) or build from source with CMake (`-DGGML_VULKAN=ON` for Vulkan).
-
-Open a **new** terminal and verify your installation and GPU device detection:
-```powershell
-llama-server --version
-llama-server --list-devices
-```
-
-### B. Download & Run a Model (e.g., Gemma 4 E4B)
-
-`llama-server` can auto-download GGUF files from Hugging Face via `-hf` (or load a local `.gguf` file via `-m`):
-
-- **Option 1 — Auto-download from Hugging Face (`Q4_K_M`, ~5.3–5.5 GB):**
-  ```powershell
-  llama-server `
-    -hf unsloth/gemma-4-E4B-it-GGUF:Q4_K_M `
-    --host 127.0.0.1 --port 8080 `
-    -ngl 99 `
-    -c 4096 `
-    -t 8 `
-    --flash-attn on `
-    --cache-type-k q8_0 --cache-type-v q8_0
-  ```
-- **Option 2 — Smaller/faster quant (`IQ4_XS`):**
-  ```powershell
-  llama-server `
-    -hf bartowski/google_gemma-4-E4B-it-GGUF:IQ4_XS `
-    --host 127.0.0.1 --port 8080 `
-    -ngl 99 -c 4096 -t 8 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
-  ```
-- **Option 3 — Load a `.gguf` stored on a custom drive/folder (e.g., `D:\models\`):**
-  ```powershell
-  llama-server `
-    -m D:\models\gemma-4-E4B-it-Q4_K_M.gguf `
-    --host 127.0.0.1 --port 8080 `
-    -ngl 99 -c 4096 -t 8 --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0
-  ```
-- **Option 4 — Enable MTP speculative decoding (faster generation, same quality):**
-  Recent `llama.cpp` builds support Gemma 4's native Multi-Token Prediction (`--spec-type draft-mtp`) with a matching MTP assistant/draft GGUF (matching what Ollama runs internally, without loading `--mmproj` for text-only translation to save RAM):
-  ```powershell
-  llama-server `
-    -m D:\models\gemma-4-E4B-it-Q4_K_M.gguf `
-    -md D:\models\gemma-4-E4B-it-assistant-MTP-Q8_0.gguf `
-    --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-backend-sampling `
-    --host 127.0.0.1 --port 8080 `
-    -ngl 99 -ngld 99 -c 2560 -t 8 --flash-attn auto
-  ```
-  *(You can also pull the draft model straight from Hugging Face using `-hfd <user>/<assistant-mtp-repo>:<quant>` instead of `-md`. If you already pulled `gemma4:e4b` in Ollama, you can point `-m` and `-md` directly at the main and draft blob files printed in Ollama's `llama-server.exe` command line to avoid downloading twice.)*
-
-*(Flag notes: `-ngl 99` offloads all layers to GPU/iGPU — use `-ngl 0` for CPU-only; `-t 8` avoids dragging throughput down on slow LP-E cores of hybrid Intel CPUs; on bash/zsh replace backticks `` ` `` with `\`. The API runs at `http://127.0.0.1:8080/v1`.)*
-
-### C. Connect & Select in This App
-
-1. **Configure `.env` (optional — these are the built-in defaults):**
-   ```dotenv
-   LLAMA_SERVER_BASE_URL=http://127.0.0.1:8080/v1
-   LLAMA_CPP_GEMMA4_E4B_MODEL=gemma-4-E4B-it
-   ```
-   *(You can also switch the built-in `gemma4_e4b_llamacpp` slot to any other model you launch on `llama-server` by changing `LLAMA_CPP_GEMMA4_E4B_MODEL` in `.env`.)*
-2. **Use in Web UI:** Pick **Gemma 4 E4B — llama.cpp Local (`gemma-4-E4B-it`)** from the **Mô hình dịch** dropdown (Tab 1 & Tab 2) or as **Pass 2** after `HY-MT1.5`.
-3. **Use in `dichtruyen` CLI:**
-   ```powershell
-   dichtruyen --preset gemma4_e4b_llamacpp --quick
-   # or inside chat:
-   /setmodel gemma4_e4b_llamacpp
-   # or file translation:
-   dichtruyen translate "path\to\book.epub" --preset gemma4_e4b_llamacpp
-   ```
-
-### D. Add a New `llama.cpp` Model Preset (`app/config.py`)
-
-To add another dedicated `llama-server` preset alongside `gemma4_e4b_llamacpp` (for example `qwen3_30b_a3b_llamacpp`):
-
-1. Add the preset dictionary inside `get_model_presets()` in [`app/config.py`](app/config.py):
-   ```python
-   {
-       "id": "qwen3_30b_a3b_llamacpp",  # Unique ID across ALL presets (Ollama + llama.cpp)
-       "label": "Qwen 3 30B-A3B — llama.cpp Local (Qwen3-30B-A3B)",
-       "backend": "llama_cpp",
-       "provider": "openai_compatible",
-       "model": "Qwen3-30B-A3B",
-       "base_url": llama_server_url,
-       "prompt_profile": "compact_local_llm",
-       "is_local_ollama": False,
-       "supported_source_langs": ["auto", "vi_convert", "zh", "en"],
-       "supports_genre": True,
-       "supports_footnotes": False,
-       "supports_glossary_extraction": False,
-       "max_chunk_chars": _scaled_chars(1500),
-       "max_chunk_chars_zh": _scaled_chars(1000),
-       "sampling_options": llama_cpp_sampling,
-       "hint": "Chạy local qua llama-server (MoE 30B / ~3B active, tắt thinking).",
-   },
-   ```
-2. *(Optional)* If you also want this preset available as a **Pass 2** polish model for `HY-MT1.5`:
-   - Add its `id` to `VALID_POLISH_MODES` in [`app/config.py`](app/config.py).
-   - Add a matching `<option value="...">` to `#filePolishSelect` and `#textPolishSelect` in [`static/index.html`](static/index.html).
-   - Add its label to `POLISH_LABELS` in [`app/cli/chat.py`](app/cli/chat.py).
-3. Restart `uvicorn` and refresh the browser (`Ctrl+F5`).
-
-> **Duplicate model names:** If two presets (e.g., Ollama and `llama.cpp`) share the exact same model string in `.env`, the Web UI keeps them distinct via their unique `id` and backend label (`Ollama Local` vs `llama.cpp Local`). In the CLI, running `/setmodel <shared-name>` opens a filtered menu to choose the backend, and non-interactive commands like `translate --preset <shared-name>` exit with code `2` listing the exact preset IDs.
-
-> **Troubleshooting `llama-server`:** If you see *"Không kết nối được tới máy chủ AI cục bộ (llama-server / OpenAI-compatible)..."*, verify `llama-server` is running at `LLAMA_SERVER_BASE_URL` (open `http://127.0.0.1:8080` in a browser). If you see a `404`, check that `LLAMA_SERVER_BASE_URL` ends in `/v1` and matches the running server's port.

@@ -47,7 +47,6 @@ POLISH_LABELS: dict[str, str] = {
     "": "Không (Tắt)",
     "gemma4_e2b": "Gemma 4 E2B (Ollama Local)",
     "gemma4_e4b": "Gemma 4 E4B (Ollama Local)",
-    "gemma4_e4b_llamacpp": "Gemma 4 E4B (llama.cpp Local)",
     "default": "Mô hình mặc định (.env)",
 }
 
@@ -236,7 +235,7 @@ def _edit_model(
     title: str = "Chọn mô hình dịch:",
 ) -> bool:
     presets = candidates if candidates is not None else get_model_presets(env_ai_config=get_env_ai_config())
-    opts = [(p["id"], f"{p['id']:<20} — {p['label']}") for p in presets]
+    opts = [(p["id"], f"{p['id']:<14} — {p['label']}") for p in presets]
     chosen = pick_fn(title, opts, current_value=settings.model_preset, input_fn=input_fn)
     if chosen is None:
         return False

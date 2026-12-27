@@ -120,7 +120,7 @@ def render_presets(presets: list[dict[str, Any]]) -> str:
     for p in presets:
         langs = ", ".join(p.get("supported_source_langs") or [])
         fn_note = "có chú giải" if p.get("supports_footnotes") else "không chú giải"
-        lines.append(f"  • {p['id']:<20}  {p['model']:<28}  [{langs}] ({fn_note})")
+        lines.append(f"  • {p['id']:<14}  {p['model']:<28}  [{langs}] ({fn_note})")
         lines.append(f"    {p['label']}")
         if p.get("hint"):
             lines.append(f"    Ghi chú: {p['hint']}")

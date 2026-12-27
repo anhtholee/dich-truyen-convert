@@ -75,43 +75,34 @@ class CliTests(unittest.TestCase):
             resolve_preset_by_name_or_id("nonexistent:99b", env_ai_config=env_cfg)
         self.assertIn("gemma4_e4b", ctx.exception.message)
 
-        p_llama_id = resolve_preset_by_name_or_id("gemma4_e4b_llamacpp", env_ai_config=env_cfg)
-        self.assertEqual(p_llama_id["id"], "gemma4_e4b_llamacpp")
-
-        p_llama_model = resolve_preset_by_name_or_id("gemma-4-E4B-it", env_ai_config=env_cfg)
-        self.assertEqual(p_llama_model["id"], "gemma4_e4b_llamacpp")
-
     def test_duplicate_model_name_disambiguation_in_cli_and_chat(self):
         env_cfg = ("gemini", "gemini-2.5-flash", "")
 
         def _dup_env(name: str, default: str = "") -> str:
-            if name in {"GEMMA4_E4B_MODEL", "LLAMA_CPP_GEMMA4_E4B_MODEL"}:
+            if name in {"GEMMA4_E2B_MODEL", "GEMMA4_E4B_MODEL"}:
                 return "gemma4:e4b"
             return default
 
         with patch("app.config._read_env_var", side_effect=_dup_env):
             # 1. Exact preset IDs still resolve unambiguously
+            self.assertEqual(resolve_preset_by_name_or_id("gemma4_e2b", env_ai_config=env_cfg)["id"], "gemma4_e2b")
             self.assertEqual(resolve_preset_by_name_or_id("gemma4_e4b", env_ai_config=env_cfg)["id"], "gemma4_e4b")
-            self.assertEqual(
-                resolve_preset_by_name_or_id("gemma4_e4b_llamacpp", env_ai_config=env_cfg)["id"],
-                "gemma4_e4b_llamacpp",
-            )
 
-            # 2. Shared model name raises AmbiguousPresetError with both backends
+            # 2. Shared model name raises AmbiguousPresetError with both presets
             with self.assertRaises(AmbiguousPresetError) as ctx:
                 resolve_preset_by_name_or_id("gemma4:e4b", env_ai_config=env_cfg)
             match_ids = [m["id"] for m in ctx.exception.matches]
-            self.assertEqual(match_ids, ["gemma4_e4b", "gemma4_e4b_llamacpp"])
+            self.assertEqual(match_ids, ["gemma4_e2b", "gemma4_e4b"])
 
-            # 3. Interactive chat `/setmodel gemma4:e4b` opens filtered menu for only those 2 backends
+            # 3. Interactive chat `/setmodel gemma4:e4b` opens filtered menu for only those 2 presets
             with tempfile.TemporaryDirectory() as tmp:
                 prefs_path = Path(tmp) / "cli_prefs.json"
                 settings = ChatSettings(model_preset="default")
                 seen_choices: list[str] = []
 
-                def _pick_llamacpp(title, options, current_value=None, input_fn=None):
+                def _pick_e4b(title, options, current_value=None, input_fn=None):
                     seen_choices.extend(val for val, _ in options)
-                    return "gemma4_e4b_llamacpp"
+                    return "gemma4_e4b"
 
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
@@ -120,10 +111,10 @@ class CliTests(unittest.TestCase):
                         settings,
                         {"last_output": ""},
                         prefs_path,
-                        pick_fn=_pick_llamacpp,
+                        pick_fn=_pick_e4b,
                     )
-                self.assertEqual(seen_choices, ["gemma4_e4b", "gemma4_e4b_llamacpp"])
-                self.assertEqual(settings.model_preset, "gemma4_e4b_llamacpp")
+                self.assertEqual(seen_choices, ["gemma4_e2b", "gemma4_e4b"])
+                self.assertEqual(settings.model_preset, "gemma4_e4b")
 
                 # 4. Non-interactive `translate --preset gemma4:e4b` exits cleanly with code 2 & lists IDs
                 book = Path(tmp) / "dup_test.txt"
@@ -132,8 +123,8 @@ class CliTests(unittest.TestCase):
                     ["--db", str(Path(tmp) / "jobs.db"), "translate", str(book), "--preset", "gemma4:e4b"]
                 )
                 self.assertEqual(code, 2)
+                self.assertIn("gemma4_e2b", err)
                 self.assertIn("gemma4_e4b", err)
-                self.assertIn("gemma4_e4b_llamacpp", err)
 
     def test_build_chapter_selection_validation(self):
         sel, skip = build_chapter_selection(10, from_chapter=2, to_chapter=4, skip_expr="3")

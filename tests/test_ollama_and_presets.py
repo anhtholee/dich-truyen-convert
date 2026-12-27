@@ -160,7 +160,7 @@ class OllamaAndPresetsTests(unittest.TestCase):
         models = defaults_res.json()["models"]
         self.assertEqual(
             [m["id"] for m in models],
-            ["default", "gemma4_e2b", "gemma4_e4b", "gemma4_e4b_llamacpp", "hy_mt_1_5"],
+            ["default", "gemma4_e2b", "gemma4_e4b", "hy_mt_1_5"],
         )
         for m in models:
             self.assertNotIn("base_url", m)
@@ -890,24 +890,24 @@ class OllamaAndPresetsTests(unittest.TestCase):
         self.assertEqual(t_oai.completed_tokens, 77)
         self.assertGreater(t_oai.final_tokens_per_sec(), 0.0)
 
-    def test_llama_cpp_routing_streaming_cancel_and_errors(self):
-        from app.config import is_local_ollama_url, resolve_model_preset
+    def test_openai_compatible_local_routing_streaming_cancel_and_errors(self):
+        from app.config import is_local_ollama_url
         from app.translator.metrics import SpeedTracker, track_translation_speed
         from app.translator.providers import _invoke_llm
 
-        # 1. URL routing separates Ollama (:11434) from llama-server (:8080)
+        # 1. URL routing separates Ollama (:11434) from other local OpenAI-compatible servers (:8080)
         self.assertTrue(is_local_ollama_url("http://localhost:11434/v1"))
         self.assertTrue(is_local_ollama_url("http://127.0.0.1:11434/api/chat"))
         self.assertFalse(is_local_ollama_url("http://127.0.0.1:8080/v1"))
         self.assertFalse(is_local_ollama_url("http://localhost:1234/v1"))
 
-        spec = resolve_model_preset("gemma4_e4b_llamacpp")
-        self.assertEqual(spec["id"], "gemma4_e4b_llamacpp")
-        self.assertEqual(spec["backend"], "llama_cpp")
-        self.assertFalse(spec["is_local_ollama"])
-        self.assertEqual(spec["sampling_options"]["extra_body"]["chat_template_kwargs"], {"enable_thinking": False})
+        sampling_opts = {
+            "temperature": 0.15,
+            "top_p": 0.6,
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}},
+        }
 
-        # 2. _invoke_llm routes llama-server to OpenAI-compatible streaming with live tokens & SpeedTracker
+        # 2. _invoke_llm routes non-Ollama local URL to OpenAI-compatible streaming with live tokens & SpeedTracker
         captured_req = {}
         streamed = []
 
@@ -940,13 +940,13 @@ class OllamaAndPresetsTests(unittest.TestCase):
             track_translation_speed(tracker),
         ):
             out = _invoke_llm(
-                provider=spec["provider"],
-                model=spec["model"],
-                base_url=spec["base_url"],
-                api_key="ollama",
+                provider="openai_compatible",
+                model="custom-local-model",
+                base_url="http://127.0.0.1:8080/v1",
+                api_key="local",
                 system_prompt="sys",
                 user_prompt="usr",
-                sampling_options=spec["sampling_options"],
+                sampling_options=sampling_opts,
                 on_token=streamed.append,
             )
         self.assertEqual(out, "Xin chào")
@@ -972,17 +972,17 @@ class OllamaAndPresetsTests(unittest.TestCase):
         with patch("app.translator.providers.OpenAI", return_value=fake_cancel_oai):
             with self.assertRaises(InterruptedError):
                 _invoke_llm(
-                    provider=spec["provider"],
-                    model=spec["model"],
-                    base_url=spec["base_url"],
-                    api_key="ollama",
+                    provider="openai_compatible",
+                    model="custom-local-model",
+                    base_url="http://127.0.0.1:8080/v1",
+                    api_key="local",
                     system_prompt=None,
                     user_prompt="usr",
                     stop_event=stop_ev,
                     on_token=_on_tok_cancel,
                 )
 
-        # 4. Connection refused on llama-server gives llama-server error (not Ollama)
+        # 4. Connection refused on non-Ollama local server gives generic OpenAI-compatible error (not Ollama)
         def _fail_conn(**kw):
             raise RuntimeError("Connection refused [WinError 10061]")
 
@@ -990,12 +990,12 @@ class OllamaAndPresetsTests(unittest.TestCase):
         with patch("app.translator.providers.OpenAI", return_value=fake_err_oai):
             with self.assertRaises(RuntimeError) as err_ctx:
                 _invoke_llm(
-                    provider=spec["provider"],
-                    model=spec["model"],
+                    provider="openai_compatible",
+                    model="custom-local-model",
                     base_url="http://127.0.0.1:8080/v1",
-                    api_key="ollama",
+                    api_key="local",
                     system_prompt=None,
                     user_prompt="usr",
                 )
-        self.assertIn("llama-server", str(err_ctx.exception))
+        self.assertIn("OpenAI-compatible", str(err_ctx.exception))
         self.assertNotIn("Ollama", str(err_ctx.exception))
